@@ -524,7 +524,8 @@ def _vm_memory(node: str, vmid) -> dict:
 
 
 def inventory() -> dict:
-    keep = ("vmid", "name", "node", "type", "status", "tags", "template", "cpu", "maxcpu", "mem", "maxmem", "uptime")
+    keep = ("vmid", "name", "node", "type", "status", "tags", "template", "hastate", "cpu", "maxcpu", "mem", "maxmem",
+            "uptime")
     guests = [{k: r.get(k) for k in keep} for r in _resources("vm")]
     for g in guests:
         if g["type"] == "qemu" and g["status"] == "running" and not g.get("template"):

@@ -255,12 +255,18 @@ class Janitor:
         everything succeeded, kept whenever something didn't. For the janitor's own guest the step is
         marked "rebooting" before the restart, which takes the janitor down with it."""
         done, snap = "no updates", None
+        # A snapshot from an attempt that was cut off: upgrading Docker in the janitor's own guest
+        # restarts the janitor mid-step, and the resumed step finds no updates left.
+        earlier = (step or {}).get("snapshot")
         if t.updates:
             try:
                 snap = self.cluster.call(t.node, "guest-snapshot", t.ident, str(self.cfg.snapshot_keep),
                                          timeout=900)["snapshot"]
             except RemoteError as exc:
                 return f"❌ {t.md}: not patched, the pre-patch snapshot failed: {exc}"
+            if step is not None:
+                step["snapshot"] = snap
+                self.state.save()
             kept = f"Snapshot {snap} kept for rollback."
             try:
                 res = self.cluster.call(t.node, "guest-patch", t.ident, timeout=3700)
@@ -271,18 +277,21 @@ class Janitor:
                 return f"❌ {t.md}: apt exited {res.get('rc')}. {kept} Last output: {' / '.join(tail)}"
             done = f"{plural(len(t.updates), 'update')} applied"
         kept = f" Snapshot {snap} kept for rollback." if snap else ""
+
+        def drop() -> str:
+            return self._drop_snapshot(t, snap) + (self._drop_snapshot(t, earlier) if earlier and earlier != snap else "")
         try:
             after = self.cluster.call(t.node, "guest-check", t.ident)
         except RemoteError as exc:
             return f"⚠️ {t.md}: {done}, but the follow-up check failed: {exc}.{kept}"
         if not after.get("restart_needed"):
-            return f"✅ {t.md}: {done}." + self._drop_snapshot(t, snap)
+            return f"✅ {t.md}: {done}." + drop()
         why = "; ".join(after.get("reasons") or [])
         if not self.cfg.reboot_guests:
             return f"✅ {t.md}: {done}. ⚠️ It needs a restart ({why}); restarts are turned off." + \
-                self._drop_snapshot(t, snap)
+                drop()
         if self.is_self(t) and step is not None:
-            note = self._drop_snapshot(t, snap)  # the janitor won't be here to do it afterwards
+            note = drop()  # the janitor won't be here to do it afterwards
             step.update(status="rebooting", result=f"✅ {t.md}: {done}, then restarted ({why}).{note}")
             self.state.save()
         try:
@@ -294,7 +303,7 @@ class Janitor:
             return f"⚠️ {t.md}: {done}; the janitor's own guest was asked to restart but kept running."
         if not self._wait_guest(t):
             return f"❌ {t.md}: {done}, restarted, but it isn't running again after {WAIT_GUEST // 60} min.{kept}"
-        return f"✅ {t.md}: {done}, then restarted ({why})." + self._drop_snapshot(t, snap)
+        return f"✅ {t.md}: {done}, then restarted ({why})." + drop()
 
     # --- docker hosts ---
 
@@ -352,19 +361,18 @@ class Janitor:
         start whatever was running and didn't come back on its own."""
         if step.get("status") != "rebooting":
             self._node_state(t.node)  # fresh: which guests are running right now
+            # HA starts (or migrates) the guests it manages itself
             step["restore"] = [str(g["vmid"]) for g in self.inventory.get("guests") or []
-                               if g.get("node") == t.node and g.get("status") == "running" and not g.get("template")]
+                               if g.get("node") == t.node and g.get("status") == "running" and not g.get("template")
+                               and not g.get("hastate")]
             step.update(status="rebooting", reboot_at=self.clock())
             self.state.save()
             if t.node == self.self_node():
                 self.notifier.report("Maintenance window: rebooting " + t.name,
-                                     [f"🔁 {t.md}: rebooting now. The janitor runs on it and finishes the window "
-                                      "when it's back."])
+                                     [f"🔁 {t.md}: rebooting now. The janitor runs on it: it carries on if HA "
+                                      "migrates its VM away, or finishes the window when the node is back."])
             self.cluster.call(t.node, "node-reboot", timeout=120)
-            if t.node == self.self_node():
-                self.sleep(WAIT_NODE)
-                return f"⚠️ {t.md}: asked to reboot, but the janitor (running on it) never went down."
-            self.sleep(60)
+            self.sleep(60)  # if the janitor's VM restarts with the node, the resumed step waits below
         deadline = self.clock() + WAIT_NODE
         while True:
             n = self._node_state(t.node)

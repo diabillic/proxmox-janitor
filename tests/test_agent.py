@@ -248,8 +248,8 @@ def test_janitor_rebooting_its_own_node_announces_and_resumes(tmp_path):
     j, c, n = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_guests=False)
 
     def die(seconds):
-        if seconds >= 1800:
-            raise Killed
+        if ("pve1", "node-reboot") in c.calls:
+            raise Killed  # its VM went down with the node
         clock.sleep(seconds)
     j.sleep = die
     with pytest.raises(Killed):
@@ -259,6 +259,45 @@ def test_janitor_rebooting_its_own_node_announces_and_resumes(tmp_path):
     lines = j2.run_window(resume=True)
     assert "rebooted" in next(l for l in lines if "**pve1**" in l)
     assert c.calls.count(("pve1", "node-reboot")) == 1  # not rebooted again after resuming
+
+
+def test_janitor_migrated_off_its_node_by_ha_carries_on(tmp_path):
+    clock = Clock()
+    c = FakeCluster(GUESTS, clock, node_reboot={"pve1"})
+    j, c, n = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_guests=False)
+    lines = j.run_window()  # never killed: HA live-migrated its VM before the node went down
+    pve1 = next(l for l in lines if "**pve1**" in l)
+    assert pve1.startswith("✅") and "rebooted" in pve1 and "never went down" not in pve1
+    assert c.calls.count(("pve1", "node-reboot")) == 1
+
+
+def test_node_reboot_leaves_ha_guests_to_ha(tmp_path):
+    clock = Clock()
+    guests = [dict(g, hastate="started") if g["vmid"] == 102 else g for g in GUESTS]
+    c = FakeCluster(guests, clock, node_reboot={"pve1"})
+    j, c, n = janitor(tmp_path, clock, cluster=c, self_guest="", redeploy=False, reboot_guests=False)
+    j.run_window()
+    assert ("pve1", "guest-start", "102") not in c.calls
+
+
+def test_snapshot_from_an_interrupted_patch_is_dropped_on_resume(tmp_path):
+    clock = Clock()
+    c = FakeCluster(GUESTS, clock)
+    patch = c.call
+
+    def call(node, request, *args, timeout=900):
+        out = patch(node, request, *args, timeout=timeout)
+        if request == "guest-patch" and args[0] == "200" and c.requests("200").count("guest-patch") == 1:
+            raise Killed  # upgrading Docker restarted the janitor's container mid-step
+        return out
+    c.call = call
+    j, _, n = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_nodes=False)
+    with pytest.raises(Killed):
+        j.run_window()
+    j2, _, n2 = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_nodes=False)
+    lines = j2.run_window(resume=True)
+    assert "no updates" in next(l for l in lines if "**docker1**" in l)
+    assert ("pve1", "guest-delsnapshot", "200", "prepatch-20261025-030000") in c.calls
 
 
 def test_failed_patch_keeps_the_snapshot_and_skips_the_restart(tmp_path):
