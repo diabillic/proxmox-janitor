@@ -97,14 +97,15 @@ class Refused(Exception):
     pass
 
 
-def run(cmd: list[str], timeout: int = 600) -> tuple[int, str]:
+def run(cmd: list[str], timeout: int = 600, stdout_only: bool = False) -> tuple[int, str]:
+    """stdout_only: on success leave stderr out, for JSON output (pvesh warns there about unreachable storages)."""
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
                        env={**os.environ, "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive"})
-    return p.returncode, p.stdout + p.stderr
+    return p.returncode, p.stdout if stdout_only and p.returncode == 0 else p.stdout + p.stderr
 
 
 def pvesh(path: str, timeout: int = 60):
-    rc, out = run(["pvesh", "get", path, "--output-format", "json"], timeout)
+    rc, out = run(["pvesh", "get", path, "--output-format", "json"], timeout, stdout_only=True)
     if rc != 0:
         raise Refused(f"pvesh {path} failed: {out.strip()[-300:]}")
     return json.loads(out)
@@ -512,7 +513,7 @@ def _vm_memory(node: str, vmid) -> dict:
     """A VM's memory as the guest sees it. Proxmox's own figure counts the guest's page cache as
     used, so a healthy VM looks nearly full. {} when the guest agent doesn't answer."""
     rc, out = run(["pvesh", "get", f"/nodes/{node}/qemu/{vmid}/agent/file-read", "--file", "/proc/meminfo",
-                   "--output-format", "json"], 20)
+                   "--output-format", "json"], 20, stdout_only=True)
     if rc != 0:
         return {}
     try:
@@ -537,7 +538,7 @@ def inventory() -> dict:
 
 
 def _resources(kind: str) -> list[dict]:
-    rc, out = run(["pvesh", "get", "/cluster/resources", "--type", kind, "--output-format", "json"], 60)
+    rc, out = run(["pvesh", "get", "/cluster/resources", "--type", kind, "--output-format", "json"], 60, stdout_only=True)
     if rc != 0:
         raise Refused(f"pvesh failed: {out.strip()[-300:]}")
     return json.loads(out)
