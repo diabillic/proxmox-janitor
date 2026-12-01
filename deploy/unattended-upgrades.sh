@@ -9,15 +9,13 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 failed=0
 for host in $NODES; do
-  scp -q "$HERE/lxc/enable-unattended-upgrades.sh" "$host:/tmp/enable-unattended-upgrades.sh"
-  out=$(ssh "$host" "for ct in \$(pct list | awk 'NR>1 && \$2==\"running\" {print \$1}'); do
+  out=$(ssh "$host" "script=\$(cat)
+    for ct in \$(pct list | awk 'NR>1 && \$2==\"running\" {print \$1}'); do
       case ' ${EXCLUDE:-} ' in *\" \$ct \"*) echo \"\$ct excluded\"; continue;; esac
       name=\$(pct config \$ct | sed -n 's/^hostname: //p')
-      pct push \$ct /tmp/enable-unattended-upgrades.sh /tmp/enable-unattended-upgrades.sh
-      res=\$(pct exec \$ct -- sh /tmp/enable-unattended-upgrades.sh 2>&1 | tail -1)
-      pct exec \$ct -- rm -f /tmp/enable-unattended-upgrades.sh
+      res=\$(pct exec \$ct -- sh -c \"\$script\" 2>&1 | tail -1)
       echo \"\$ct \$name \$res\"
-    done; rm -f /tmp/enable-unattended-upgrades.sh")
+    done" < "$HERE/lxc/enable-unattended-upgrades.sh")
   while read -r line; do
     [[ -n "$line" ]] || continue
     echo "  $host: ${line/@@/}"

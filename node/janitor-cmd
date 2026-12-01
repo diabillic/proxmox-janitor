@@ -7,19 +7,21 @@ can ask for exactly these things and nothing else. Each prints one JSON object o
   inventory                       every guest and node in the cluster: status, tags, CPU, memory
   node-check                      apt update, pending upgrades and whether this node needs a reboot
   node-patch                      apt full-upgrade on this node (refused unless the cluster is quorate)
-  node-reboot                     reboot this node in 20s (refused unless quorate with every node online)
+  node-reboot                     reboot this node in 20s (refused unless quorate with every node online,
+                                  and no other node reboot was asked for in the last 5 minutes)
   guest-check VMID                updates and restart facts for a running guest on this node
   guest-snapshot VMID KEEP        snapshot prepatch-<UTC time>; keep only the newest KEEP prepatch snapshots
   guest-delsnapshot VMID NAME     delete one of those prepatch snapshots (after a successful patch)
   guest-patch VMID                apt full-upgrade inside the guest
   guest-reboot VMID               restart a guest, detached (it completes even if the caller goes away)
-  guest-status VMID               whether it's running (and, for a VM, whether its guest agent answers)
+  guest-status VMID               whether it's running, its uptime in seconds, and (for a VM) whether its
+                                  guest agent answers
   guest-start VMID                start a stopped guest (after a node reboot)
   guest-disks VMID                each volume: size, storage, and the filesystems on it with their usage
-  guest-grow VMID DISK GB MAXPCT  add GB to a volume and grow the filesystem on it, unless that would
-                                  take the volume's storage past MAXPCT percent used
+  guest-grow VMID DISK GB MAXPCT  add GB (at most 50) to a volume and grow the filesystem on it, unless that would
+                                  take the volume's storage past MAXPCT percent used (90 at most)
   guest-resize VMID cores|memory N MAXPCT
-                                  raise a guest's cores, or memory to N MiB, unless that's more cores than
+                                  raise a guest's cores (to 8 at most), or memory to N MiB (32768 at most), unless that's more cores than
                                   the node has or would commit over MAXPCT percent of the node's RAM to
                                   running guests; an LXC takes it live, a VM at its next restart
 """
@@ -38,6 +40,9 @@ from datetime import datetime, timezone
 SNAPSHOT_PREFIX = "prepatch-"
 GIB = 1024 ** 3
 GROWABLE_FS = ("ext4", "xfs", "btrfs")
+MAX_GROW_GB, MAX_PCT, MAX_CORES, MAX_MEMORY_MIB = 50, 90, 8, 32768  # the janitor's own policy, enforced here
+REBOOT_LOCK = "/etc/pve/janitor-reboot.lock"  # cluster-wide: "<epoch seconds> <node>"
+REBOOT_LOCK_SECONDS = 300
 APT_UPGRADE = ("apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "
                "-o DPkg::Lock::Timeout=300 full-upgrade")
 
@@ -45,8 +50,10 @@ APT_UPGRADE = ("apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Option
 CHECK_SH = r"""
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C
 command -v apt-get >/dev/null 2>&1 || { echo "@@UNSUPPORTED"; exit 0; }
-apt-get update -q >/tmp/.janitor-update 2>&1; echo "@@UPDATE_RC $?"
-grep -E '^(E|Err):' /tmp/.janitor-update | head -5 | sed 's/^/@@UPDATE_ERR /'
+tmp=$(mktemp) || { echo "@@UPDATE_ERR mktemp failed"; echo "@@UPDATE_RC 1"; exit 0; }
+trap 'rm -f "$tmp"' EXIT
+apt-get update -q >"$tmp" 2>&1; echo "@@UPDATE_RC $?"
+grep -E '^(E|Err):' "$tmp" | head -5 | sed 's/^/@@UPDATE_ERR /'
 apt-get -s -o Debug::NoLocking=1 full-upgrade 2>/dev/null | grep -E '^(Inst|Remv) '
 [ -e /run/reboot-required ] && echo "@@REBOOT_FILE"
 # Named by executable, not comm: comm is often a thread name such as MainThread or (sd-pam)
@@ -60,9 +67,12 @@ echo "@@KERNEL $(uname -r) $(ls /boot/vmlinuz-* 2>/dev/null | sed 's|^/boot/vmli
 
 PATCH_SH = r"""
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C
+tmp=$(mktemp) || { echo "mktemp failed"; echo "@@RC 1"; exit 0; }
+trap 'rm -f "$tmp"' EXIT
+dpkg --configure -a --force-confdef --force-confold >"$tmp" 2>&1  # repair a patch killed mid-dpkg
 apt-get update -q >/dev/null 2>&1
-%s >/tmp/.janitor-upgrade 2>&1; rc=$?
-tail -40 /tmp/.janitor-upgrade
+%s >"$tmp" 2>&1; rc=$?
+tail -40 "$tmp"
 echo "@@RC $rc"
 """ % APT_UPGRADE
 
@@ -282,7 +292,13 @@ def guest_status(vmid: str) -> dict:
     kind = guest_type(vmid)
     running = guest_running(vmid, kind)
     agent = kind == "qemu" and running and run(["qm", "agent", vmid, "ping"], 30)[0] == 0
-    return {"vmid": vmid, "type": kind, "running": running, "agent": agent}
+    status = {"vmid": vmid, "type": kind, "running": running, "agent": agent}
+    if running:
+        try:
+            status["uptime"] = int(pvesh(f"/nodes/{socket.gethostname()}/{kind}/{vmid}/status/current")["uptime"])
+        except (Refused, KeyError, TypeError, ValueError):
+            pass  # no uptime: the janitor falls back to waiting a fixed time
+    return status
 
 
 def guest_start(vmid: str) -> dict:
@@ -381,6 +397,8 @@ def guest_grow(vmid: str, disk: str, gb: str, maxpct: str) -> dict:
     volumes = _volumes(vmid, kind)
     if disk not in volumes:
         raise Refused(f"{vmid} has no resizable volume {disk}")
+    gb = str(min(int(gb), MAX_GROW_GB))
+    maxpct = str(min(int(maxpct), MAX_PCT))
     vol, add = volumes[disk], int(gb) * GIB
     st = _storage(vol["storage"])
     if not st["total"] or (st["used"] + add) * 100 / st["total"] > int(maxpct):
@@ -425,7 +443,8 @@ def guest_resize(vmid: str, what: str, value: str, maxpct: str) -> dict:
     kind = guest_type(vmid)
     cfg = guest_config(vmid, kind)  # pending values included: never "raise" to below one already waiting
     host = pvesh(f"/nodes/{socket.gethostname()}/status")
-    new = int(value)
+    new = min(int(value), MAX_CORES if what == "cores" else MAX_MEMORY_MIB)
+    maxpct = str(min(int(maxpct), MAX_PCT))
     if what == "cores":
         if float(cfg.get("cpulimit") or 0):
             raise Refused("it has a CPU limit (cpulimit); raise that by hand")
@@ -435,7 +454,7 @@ def guest_resize(vmid: str, what: str, value: str, maxpct: str) -> dict:
         cur = int(cfg.get("cores") or (1 if kind == "qemu" else 0)) * sockets
         if not cur:
             raise Refused("it has no core limit, so it can already use every core of the node")
-        new = -(-new // sockets) * sockets
+        new = min(-(-new // sockets) * sockets, MAX_CORES // sockets * sockets)
         cpus = int(host["cpuinfo"]["cpus"])
         if new > cpus:
             raise Refused(f"{new} cores is more than node {socket.gethostname()} has ({cpus})")
@@ -502,9 +521,33 @@ def node_reboot() -> dict:
     if not quorate or offline:
         raise Refused("not rebooting: the cluster must be quorate with every node online "
                       f"(offline: {', '.join(offline) or 'none'})")
+    me = socket.gethostname()
+    rc, out = run(["systemctl", "list-units", "--all", "--plain", "--no-legend", "janitor-node-reboot.*"], 30)
+    if out.strip():
+        raise Refused("a reboot of this node is already scheduled")
+    try:
+        with open(REBOOT_LOCK, encoding="ascii") as f:
+            stamp, other = f.read().split()[:2]
+        age = time.time() - float(stamp)
+    except (OSError, ValueError):
+        age, other = REBOOT_LOCK_SECONDS, ""  # missing or unreadable: no earlier request to honour
+    if age < REBOOT_LOCK_SECONDS:
+        # An earlier request is fine once its node has rebooted (it's online again: checked above).
+        up = {r["node"]: r.get("uptime") or 0 for r in _resources("node")}.get(other)
+        if other == me or up is None or up >= age:
+            raise Refused(f"not rebooting: node {other} was asked to reboot {int(age)}s ago and hasn't been back since")
+    try:
+        with open(REBOOT_LOCK, "w", encoding="ascii") as f:
+            f.write(f"{int(time.time())} {me}\n")
+    except OSError as exc:
+        raise Refused(f"couldn't write the cluster reboot lock: {exc}")
     rc, out = run(["systemd-run", "--on-active=20", "--unit=janitor-node-reboot", "--collect", "--quiet",
                    "systemctl", "reboot"], 60)
     if rc != 0:
+        try:
+            os.remove(REBOOT_LOCK)
+        except OSError:
+            pass
         raise Refused(f"couldn't schedule the reboot: {out.strip()[-300:]}")
     return {"node": socket.gethostname(), "rebooting": True, "in_seconds": 20}
 
@@ -570,7 +613,7 @@ def dispatch(command_line: str) -> dict:
         raise Refused(f"unknown request {words[0] if words else '(empty)'!r}")
     fn, patterns = COMMANDS[words[0]]
     args = words[1:]
-    if len(args) != len(patterns) or not all(re.fullmatch(p, a) for p, a in zip(patterns, args)):
+    if len(args) != len(patterns) or not all(re.fullmatch(p, a, re.ASCII) for p, a in zip(patterns, args)):
         raise Refused(f"bad arguments for {words[0]}")
     return fn(*args)
 
@@ -582,6 +625,8 @@ def main() -> int:
         result, code = {"error": str(exc)}, 1
     except subprocess.TimeoutExpired as exc:
         result, code = {"error": f"timed out after {exc.timeout}s"}, 1
+    except Exception as exc:  # the caller expects JSON, not a traceback
+        result, code = {"error": f"unexpected {type(exc).__name__}: {exc}"}, 1
     print(json.dumps(result))
     return code
 

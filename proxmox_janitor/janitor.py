@@ -229,13 +229,18 @@ class Janitor:
         return None
 
     def _wait_guest(self, t: Target) -> bool:
-        deadline = self.clock() + WAIT_GUEST
+        asked = self.clock()
+        deadline = asked + WAIT_GUEST
         self.sleep(15)
         while self.clock() < deadline:
             try:
                 st = self.cluster.call(t.node, "guest-status", t.ident, timeout=90)
                 if st.get("running") and (t.kind != "qemu" or st.get("agent")):
-                    return True
+                    up, elapsed = st.get("uptime"), self.clock() - asked
+                    # Up since after the restart was asked for, not still shutting down. Without an
+                    # uptime (older janitor-cmd on the node) just give the shutdown time to finish.
+                    if (up is not None and up < elapsed + 30) or (up is None and elapsed >= 90):
+                        return True
             except RemoteError:
                 pass
             self.sleep(10)
@@ -291,8 +296,10 @@ class Janitor:
             return f"✅ {t.md}: {done}. ⚠️ It needs a restart ({why}); restarts are turned off." + \
                 drop()
         if self.is_self(t) and step is not None:
-            note = drop()  # the janitor won't be here to do it afterwards
-            step.update(status="rebooting", result=f"✅ {t.md}: {done}, then restarted ({why}).{note}")
+            # Keep the snapshot(s) until the restarted janitor confirms the guest came back up.
+            step.update(status="rebooting", snapshot=snap, result=f"✅ {t.md}: {done}, then restarted ({why}).")
+            if earlier and earlier != snap:
+                step["earlier_snapshot"] = earlier
             self.state.save()
         try:
             self.cluster.call(t.node, "guest-reboot", t.ident, timeout=120)
@@ -431,8 +438,11 @@ class Janitor:
                 continue
             try:
                 step["result"] = self._run_step(step)
-            except RemoteError as exc:
-                step["result"] = f"❌ {step['kind']} {step['id']}: {exc}"
+            except Exception as exc:  # one failed step must not skip the rest of the window
+                if not isinstance(exc, RemoteError):
+                    log.exception("Step %s %s failed", step["kind"], step["id"])
+                step["result"] = (f"❌ {step['kind']} {step['id']}: {exc}" if isinstance(exc, RemoteError)
+                                  else f"❌ {step['kind']} {step['id']}: {type(exc).__name__}: {exc}")
             step["status"] = "done"
             self.state.save()
         win["finished"] = self.clock()
@@ -450,7 +460,11 @@ class Janitor:
             if t is None:
                 return f"⏭️ guest {step['id']}: no longer in the cluster."
             if step["status"] == "rebooting":  # resumed after the janitor's own guest restarted
-                return step.get("result") or f"✅ {t.md}: restarted."
+                snap, earlier = step.get("snapshot"), step.get("earlier_snapshot")
+                note = self._drop_snapshot(t, snap) + (
+                    self._drop_snapshot(t, earlier) if earlier != snap else ""
+                )
+                return (step.get("result") or f"✅ {t.md}: restarted.") + note
             step["status"] = "running"
             self.state.save()
             if t.status != "running" or t.error:

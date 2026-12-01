@@ -138,7 +138,11 @@ def _post_webhook(url: str, payload: dict) -> bool:
             log.warning("Discord webhook failed: %s", type(exc).__name__)
             return False
         if r.status_code == 429:  # rate limited: wait as told, then retry
-            time.sleep(min(float(r.json().get("retry_after", 1)), 10))
+            try:
+                wait = float(r.json().get("retry_after", 1))
+            except (ValueError, TypeError, AttributeError):  # non-JSON 429 (e.g. a proxy page)
+                wait = 2.0
+            time.sleep(min(wait, 10))
             continue
         if r.ok:
             return True

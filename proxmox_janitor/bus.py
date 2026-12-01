@@ -38,6 +38,8 @@ log = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = "2025-06-18"
 MAX_BODY = 1_000_000
+MAX_PENDING = 50
+_JSON_TYPES = {"string": str, "boolean": bool, "array": list, "object": dict}
 
 
 @dataclass
@@ -161,6 +163,7 @@ class Approvals:
 
     def handle(self, tool: BusTool, args: dict) -> Any:
         """Entry point for every destructive call."""
+        validate_args(tool, args)
         return self.run_audited(tool, args) if self.mode == "client" else self.request(tool, args)
 
     def run_audited(self, tool: BusTool, args: dict) -> Any:
@@ -181,6 +184,7 @@ class Approvals:
         return {"status": "done", "action": action.describe(), "result": result}
 
     def request(self, tool: BusTool, args: dict) -> dict:
+        validate_args(tool, args)
         if not self.enabled:
             return {"status": "refused", "reason": "Actions need an approval channel (APPROVAL_NOTIFY_URLS) and none "
                                                    "is configured on this agent. Tell the operator what you'd do instead."}
@@ -189,6 +193,9 @@ class Approvals:
         with self._lock:
             for k in [k for k, p in self._pending.items() if p.expires < now]:
                 del self._pending[k]
+            if len(self._pending) >= MAX_PENDING:
+                return {"status": "refused", "reason": "Too many actions are waiting for approval. Ask the operator to "
+                                                       "confirm or cancel some, or wait for them to expire."}
             self._pending[action.id] = action
         sent = self._notify(
             f"🔐 Approval code {action.code}", "warning", action,
@@ -209,6 +216,7 @@ class Approvals:
         }
 
     def confirm(self, action_id: str, code: str) -> Any:
+        cancelled = None
         with self._lock:
             action = self._pending.get(str(action_id))
             if action is None or action.expires < time.time():
@@ -218,14 +226,16 @@ class Approvals:
             if not hmac.compare_digest(str(code).strip().encode(), action.code.encode()):
                 action.attempts += 1
                 left = self.max_attempts - action.attempts
-                if left <= 0:
-                    del self._pending[action.id]
-                    log.warning("Approval for action %s cancelled after %d wrong codes", action.id, action.attempts)
-                    self._notify("🚫 Action cancelled", "warning", action,
-                                 f"Cancelled after {action.attempts} wrong codes.")
-                    return {"status": "refused", "reason": "Wrong code; the action has been cancelled."}
-                return {"status": "refused", "reason": f"Wrong code; {left} attempt(s) left. Ask the operator again."}
-            del self._pending[action.id]
+                if left > 0:
+                    return {"status": "refused", "reason": f"Wrong code; {left} attempt(s) left. Ask the operator again."}
+                del self._pending[action.id]
+                cancelled = action
+            else:
+                del self._pending[action.id]
+        if cancelled:  # notify outside the lock: it is a network call
+            log.warning("Approval for action %s cancelled after %d wrong codes", action.id, action.attempts)
+            self._notify("🚫 Action cancelled", "warning", action, f"Cancelled after {action.attempts} wrong codes.")
+            return {"status": "refused", "reason": "Wrong code; the action has been cancelled."}
         log.info("Approved action %s: running %s", action.id, action.tool.name)
         return {"status": "approved", "action": action.describe(), "result": action.tool.fn(**action.args)}
 
@@ -250,6 +260,40 @@ class Approvals:
 APPROVAL_TOOLS = {"confirm_action", "cancel_action"}
 
 
+def _type_ok(value: Any, spec: dict) -> bool:
+    t = spec.get("type")
+    if t == "integer":
+        ok = isinstance(value, int) and not isinstance(value, bool)
+    elif t == "number":
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+    elif t in _JSON_TYPES:
+        ok = isinstance(value, _JSON_TYPES[t])
+    else:
+        return True
+    if ok and t == "array" and isinstance(spec.get("items"), dict):
+        ok = all(_type_ok(v, spec["items"]) for v in value)
+    return ok
+
+
+def validate_args(tool: BusTool, args: Any) -> None:
+    """Check arguments against the tool's input_schema (required keys, basic types); raises ValueError."""
+    if not isinstance(args, dict):
+        raise ValueError("arguments must be an object")
+    sch = tool.input_schema
+    props, required = sch.get("properties") or {}, sch.get("required") or []
+    missing = [k for k in required if k not in args]
+    if missing:
+        raise ValueError(f"missing required argument(s): {', '.join(missing)}")
+    for key, value in args.items():
+        spec = props.get(key)
+        if spec is None:  # undeclared key: the tool's own signature rejects it if unknown
+            continue
+        if value is None and key not in required:
+            continue
+        if not _type_ok(value, spec):
+            raise ValueError(f"argument {key!r} must be of type {spec.get('type')}")
+
+
 def _rpc_result(id_: Any, result: Any) -> dict:
     return {"jsonrpc": "2.0", "id": id_, "result": result}
 
@@ -261,6 +305,7 @@ def _rpc_error(id_: Any, code: int, message: str) -> dict:
 def make_handler(token: str, tools: dict[str, BusTool], server_name: str, version: str, approvals: Approvals):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 30  # drop stalled connections
 
         def log_message(self, fmt, *args):  # route through logging, quietly
             log.debug("bus %s - " + fmt, self.address_string(), *args)
@@ -275,7 +320,8 @@ def make_handler(token: str, tools: dict[str, BusTool], server_name: str, versio
             self.wfile.write(data)
 
         def _authorized(self) -> bool:
-            supplied = self.headers.get("x-api-key") or self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+            auth = self.headers.get("Authorization", "")
+            supplied = self.headers.get("x-api-key") or (auth[7:].strip() if auth.startswith("Bearer ") else "")
             return bool(token) and hmac.compare_digest(supplied.encode(), token.encode())
 
         def do_GET(self):
@@ -288,13 +334,22 @@ def make_handler(token: str, tools: dict[str, BusTool], server_name: str, versio
                 return self._send(404, {"error": "not found"})
             if not self._authorized():
                 return self._send(401, {"error": "unauthorized"})
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0:
+                self.close_connection = True
+                return self._send(400, {"error": "bad Content-Length"})
             if length > MAX_BODY:
+                self.close_connection = True
                 return self._send(413, {"error": "body too large"})
             try:
                 msg = json.loads(self.rfile.read(length) or b"{}")
             except ValueError:
                 return self._send(400, _rpc_error(None, -32700, "parse error"))
+            if not isinstance(msg, dict):
+                return self._send(400, _rpc_error(None, -32600, "invalid request"))
             method, id_ = msg.get("method"), msg.get("id")
             if id_ is None:  # notification
                 return self._send(202)
@@ -309,12 +364,19 @@ def make_handler(token: str, tools: dict[str, BusTool], server_name: str, versio
                 return self._send(200, _rpc_result(id_, {"tools": [t.listing() for t in tools.values()]}))
             if method == "tools/call":
                 params = msg.get("params") or {}
-                tool = tools.get(params.get("name"))
+                if not isinstance(params, dict):
+                    return self._send(200, _rpc_error(id_, -32602, "params must be an object"))
+                name = params.get("name")
+                tool = tools.get(name) if isinstance(name, str) else None
                 if tool is None:
-                    return self._send(200, _rpc_error(id_, -32602, f"unknown tool {params.get('name')}"))
-                args = params.get("arguments") or {}
+                    return self._send(200, _rpc_error(id_, -32602, f"unknown tool {name}"))
+                args = params.get("arguments")
+                args = {} if args is None else args
+                if not isinstance(args, dict):
+                    return self._send(200, _rpc_error(id_, -32602, "arguments must be an object"))
                 log.info("bus call %s(%s)", tool.name, ", ".join(sorted(args)))
                 try:
+                    validate_args(tool, args)
                     # Destructive tools go through the approval policy (code or audited client approval).
                     gated = not tool.read_only and tool.name not in APPROVAL_TOOLS
                     data = approvals.handle(tool, args) if gated else tool.fn(**args)
