@@ -32,7 +32,7 @@ AGENT_NAME = (__package__ or "agent").split(".")[0].replace("_", "-")
 # dashboard-icons icon (via jsDelivr); a full URL is used as it is, for services that set has no icon for.
 ICONS = "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons@main/png/{}.png"
 SERVICES = {"sonarr": "sonarr", "radarr": "radarr", "unraid": "unraid", "proxmox": "proxmox",
-            "dockerfile": "docker", "crowdsec": "crowdsec", "unifi": "unifi",
+            "dockerfile": "docker", "crowdsec": "crowdsec", "homenet": "crowdsec", "unifi": "unifi",
             "gdrive": "google-drive", "pihole": "pi-hole",
             "sensi": "https://cdn.jsdelivr.net/gh/diabillic/sensi-agent@main/assets/sensi.png"}
 AVATAR = next((icon if icon.startswith("https://") else ICONS.format(icon)
