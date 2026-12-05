@@ -928,11 +928,12 @@ def test_scripts_avoid_hardcoded_tmp():
     assert "sh -s" not in unattended
 
 
-@pytest.mark.parametrize("workflow", [".github/workflows/deploy.yml"])
-def test_deploy_renders_every_setting_it_is_given(workflow):
-    path = ROOT / workflow
-    if not path.exists():
-        pytest.skip("workflow not present")
+DEPLOY_WORKFLOWS = sorted(p for p in ROOT.rglob("deploy.yml")
+                 if p.parent.name == "workflows" and not {".venv", ".git"} & set(p.parts))
+
+
+@pytest.mark.parametrize("path", DEPLOY_WORKFLOWS, ids=lambda p: p.as_posix())
+def test_deploy_renders_every_setting_it_is_given(path):
     wf = path.read_text(encoding="utf-8")
     step = wf.split("- name: Render agent.env", 1)[1].split("- name:", 1)[0]
     env_block, run_block = step.split("run: |", 1)
