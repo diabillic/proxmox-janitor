@@ -5,12 +5,16 @@ URLs get it as an embed: colour bar by level, agent name above the title, sectio
 timestamp in the footer, posted under the agent's own name and service icon (not the webhook's
 defaults). Every other Apprise URL (ntfy, Pushover, email, ...) gets the same content as markdown
 text.
+With ALERT_RELAY_URL and ALERT_TOKEN set, a Discord message goes to Master Button Pusher instead, which
+posts it on the agent's behalf (with the agent's name and icon); if no relay address takes it, the agent
+posts it itself as above, so an alert is never lost to the relay.
 The same file is shared by every agent: keep the copies identical.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -101,6 +105,9 @@ class Outbox:
     def __init__(self, urls: list[str], kind: str = "notification", username: str = AGENT_NAME,
                  avatar: str = AVATAR):
         self.username, self.avatar = username[:80], avatar  # 80: Discord's limit
+        # Master Button Pusher: addresses tried in order (this Docker host's bridge first, then others)
+        self.relays = [u.strip().rstrip("/") for u in os.environ.get("ALERT_RELAY_URL", "").split(",") if u.strip()]
+        self.relay_token = os.environ.get("ALERT_TOKEN", "").strip()
         self.webhooks = [u for u in urls if WEBHOOK.match(u.split("?", 1)[0])]
         self.apobj = apprise.Apprise()
         for url in urls:
@@ -120,6 +127,8 @@ class Outbox:
                     payload["username"] = self.username
                 if self.avatar:
                     payload["avatar_url"] = self.avatar
+                if self.relays and self.relay_token and self._relay(url, embed):
+                    continue
                 ok = _post_webhook(url, payload) and ok
         if len(self.apobj):
             title = f"{msg.author}: {msg.title}" if msg.author else msg.title
@@ -128,6 +137,23 @@ class Outbox:
         if not ok:
             log.warning("One or more notification targets failed")
         return ok
+
+
+    def _relay(self, url: str, embed: dict) -> bool:
+        """True once Master Button Pusher posted it; False means post it directly."""
+        body = {"agent": self.username, "icon": self.avatar, "webhook": url, "embeds": [embed]}
+        for relay in self.relays:
+            try:
+                r = requests.post(f"{relay}/alert", json=body, timeout=(3, 30),
+                                  headers={"Authorization": f"Bearer {self.relay_token}"})
+            except requests.RequestException:
+                continue  # not reachable from here: try the next address
+            if r.ok:
+                return True
+            log.warning("Master Button Pusher didn't post the alert (HTTP %s); posting it directly", r.status_code)
+            return False
+        log.warning("Master Button Pusher isn't reachable; posting the alert directly")
+        return False
 
 
 def _post_webhook(url: str, payload: dict) -> bool:
