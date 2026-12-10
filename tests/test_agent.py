@@ -10,7 +10,6 @@ import pytest
 
 from proxmox_janitor.config import Config
 from proxmox_janitor.findings import Finding
-from proxmox_janitor.janitor import Janitor, Target, schedule_due
 from proxmox_janitor.monitor import GIB, MIB, Monitor, grow_gb, resize_to
 from proxmox_janitor.notify import CPU, DISK, MEM, PENDING, RESTART, Notifier, is_health
 from proxmox_janitor.pve import Cluster, Remote, RemoteError
@@ -148,309 +147,22 @@ class FakeNotifier:
 
 def cfg(tmp_path, **kw):
     c = Config(nodes={"pve1": "192.0.2.11", "pve2": "192.0.2.12"}, docker_hosts={"docker1": "192.0.2.21"},
-               self_guest="200", state_path=str(tmp_path / "s.json"))
+               state_path=str(tmp_path / "s.json"))
     for k, v in kw.items():
         setattr(c, k, v)
     return c
 
 
-def janitor(tmp_path, clock, cluster=None, docker=None, **kw):
-    cluster = cluster or FakeCluster(GUESTS, clock)
-    n = FakeNotifier()
-    j = Janitor(cluster, docker or FakeDocker(clock), cfg(tmp_path, **kw), n, State(str(tmp_path / "s.json")),
-                sleep=clock.sleep, clock=clock)
-    return j, cluster, n
-
-
-class UptimeCluster(FakeCluster):
-    """guest-status like a node: still running (old uptime) until the guest has really restarted."""
-
-    def __init__(self, *a, uptime=True, **kw):
-        super().__init__(*a, **kw)
-        self.asked, self.with_uptime, self.last_status = None, uptime, None
-
-    def call(self, node, request, *args, timeout=900):
-        if request == "guest-reboot":
-            self.asked = self.clock()
-        if request == "guest-status":
-            self.calls.append((node, request, *args))
-            self.last_status = self.clock()
-            if not self.with_uptime:
-                return {"running": True, "agent": True}
-            back = self.asked + 100  # shutting down until then
-            up = self.clock() - back if self.clock() >= back else self.clock() - self.asked + 5000
-            return {"running": True, "agent": True, "uptime": up}
-        return super().call(node, request, *args, timeout=timeout)
-
-
-def test_guest_restart_waits_for_the_reboot_to_happen(tmp_path):
-    clock = Clock()
-    c = UptimeCluster(GUESTS, clock, need_restart={"101"})
-    j, c, n = janitor(tmp_path, clock, cluster=c, self_guest="")
-    lines = j.run_window()
-    assert "then restarted" in next(l for l in lines if "**web**" in l)
-    assert c.last_status - c.asked >= 100  # not fooled by the guest still shutting down
-
-
-def test_guest_restart_without_uptime_waits_at_least_90s(tmp_path):
-    clock = Clock()
-    c = UptimeCluster(GUESTS, clock, uptime=False, need_restart={"101"})
-    j, c, n = janitor(tmp_path, clock, cluster=c, self_guest="")
-    j.run_window()
-    assert c.last_status - c.asked >= 90
-
-
-def test_window_carries_on_after_an_unexpected_error(tmp_path):
-    clock = Clock()
-    j, c, n = janitor(tmp_path, clock, self_guest="")
-    real = j._run_step
-
-    def boom(step):
-        if step["kind"] == "guest" and step["id"] == "102":
-            raise KeyError("oops")
-        return real(step)
-
-    j._run_step = boom
-    lines = j.run_window()
-    assert any("❌ guest 102: KeyError" in l for l in lines)
-    assert any("**pve1**" in l for l in lines) and j.state["window"]["finished"]  # nodes still got patched
-
-
 # --- checks ---
 
-def test_check_files_updates_for_the_window(tmp_path):
-    clock = Clock()
-    j, c, n = janitor(tmp_path, clock)
-    fs = {f.key: f for f in j.check()}
-    assert fs["updates:guest:101"].section == PENDING and fs["updates:guest:101"].once
-    assert "Sun 03:00 maintenance window" in fs["updates:guest:102"].summary  # every priority, no approval
-    assert fs["updates:node:pve1"].severity == "info"
-    assert fs["stopped:guest:103"].severity == "info" and not any("900" in k for k in fs)
-
-
-def test_schedule(tmp_path):
-    c = cfg(tmp_path)
-    assert schedule_due(c, {}, datetime(2026, 10, 25, 3, 10)) == ["window"]  # a Sunday, before the daily check
-    assert schedule_due(c, {"window": "2026-10-25"}, datetime(2026, 10, 25, 7, 5)) == ["check"]
-    assert schedule_due(c, {}, datetime(2026, 10, 25, 6, 30)) == []  # window's 3 h are over, check not yet
-    assert schedule_due(c, {}, datetime(2026, 10, 26, 3, 10)) == []  # Monday
-
-
-# --- the maintenance window ---
-
-def test_window_order_puts_everything_of_its_own_last(tmp_path):
-    clock = Clock()
-    j, c, n = janitor(tmp_path, clock, docker=FakeDocker(clock), docker_hosts={"docker1": "a", "docker2": "b"})
-    j.check()
-    steps = [(s["kind"], s["id"]) for s in j.plan_steps()]
-    guests = [i for k, i in steps if k == "guest"]
-    assert guests == ["102", "101", "200"]  # by node, the janitor's own VM (200) last
-    assert [i for k, i in steps if k == "redeploy"] == ["docker2", "docker1"]  # its own host last
-    assert [i for k, i in steps if k == "node"] == ["pve2", "pve1"]  # its own node last
-    assert [k for k, _ in steps] == ["guest"] * 3 + ["redeploy"] * 2 + ["node"] * 2
-
-
-def test_window_patches_restarts_rebuilds_and_reboots(tmp_path):
-    clock = Clock()
-    c = FakeCluster(GUESTS, clock, need_restart={"101"}, node_reboot={"pve2"})
-    j, c, n = janitor(tmp_path, clock, cluster=c, self_guest="", docker=FakeDocker(clock, ["a", "b"]))
-    lines = j.run_window()
-    assert c.requests("101") == ["guest-check", "guest-snapshot", "guest-patch", "guest-check", "guest-reboot",
-                                 "guest-status", "guest-delsnapshot", "guest-start", "guest-check"]  # pve2 rebooted
-    assert "then restarted" in next(l for l in lines if "**web**" in l)
-    assert "✅ **docker1**: rebuilt 2 agents fully patched (a, b)." in lines
-    pve2 = next(l for l in lines if "**pve2**" in l)
-    assert "rebooted (running kernel a, newest installed b)" in pve2
-    assert ("pve1", "node-reboot") not in [c_[:2] for c_ in c.calls]  # pve1 didn't need one
-    assert n.reports[-1][0] == "Maintenance window" and j.state["window"]["finished"]
-
-
-def test_node_reboot_restarts_guests_that_dont_start_on_boot(tmp_path):
-    clock = Clock()
-    c = FakeCluster(GUESTS, clock, node_reboot={"pve1"})
-    j, c, n = janitor(tmp_path, clock, cluster=c, self_guest="", redeploy=False)
-    lines = j.run_window()
-    assert ("pve1", "guest-start", "102") in c.calls and "Started 102 again" in next(l for l in lines if "**pve1**" in l)
-
-
-def test_janitor_restarting_its_own_guest_resumes_the_window(tmp_path):
-    clock = Clock()
-    c = FakeCluster(GUESTS, clock, need_restart={"200"})
-    j, c, n = janitor(tmp_path, clock, cluster=c, redeploy=False)
-
-    def die(seconds):
-        if seconds >= 600:
-            raise Killed  # its own guest restarting takes the janitor down
-        clock.sleep(seconds)
-    j.sleep = die
-    with pytest.raises(Killed):
-        j.run_window()
-    step = next(s for s in j.state["window"]["steps"] if s["id"] == "200")
-    assert step["status"] == "rebooting" and "then restarted" in step["result"]
-    assert step["snapshot"] == "prepatch-20261025-030000"
-    assert c.requests("200")[-1] == "guest-reboot"
-    assert "guest-delsnapshot" not in c.requests("200")  # kept until the guest comes back up
-
-    j2, _, n2 = janitor(tmp_path, clock, cluster=c, redeploy=False)  # the restarted janitor, same state file
-    lines = j2.run_window(resume=True)
-    assert any("**docker1**" in l and "then restarted" in l for l in lines)
-    assert ("pve1", "guest-delsnapshot", "200", "prepatch-20261025-030000") in c.calls
-    assert c.requests("200").count("guest-patch") == 1  # not patched twice
-    assert n2.reports[-1][0] == "Maintenance window"
-
-
-def test_self_reboot_failure_keeps_the_snapshot(tmp_path):
-    clock = Clock()
-    c = FakeCluster(GUESTS, clock, need_restart={"200"}, fail={("guest-reboot", "200"): "reboot timed out"})
-    j, c, _ = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_nodes=False)
-    lines = j.run_window()
-    docker1 = next(l for l in lines if "**docker1**" in l)
-    assert docker1.startswith("⚠️") and "kept for rollback" in docker1
-    assert "guest-delsnapshot" not in c.requests("200")
-
-
-def test_self_reboot_resume_drops_earlier_snapshot(tmp_path):
-    clock = Clock()
-    c = FakeCluster(GUESTS, clock, need_restart={"200"})
-    orig_call = c.call
-    snaps = iter(["prepatch-20261025-030000", "prepatch-20261025-030500"])
-    patch_calls = 0
-
-    def call(node, request, *args, timeout=900):
-        nonlocal patch_calls
-        if request == "guest-snapshot" and args[0] == "200":
-            c.calls.append((node, request, *args))
-            return {"snapshot": next(snaps), "deleted": []}
-        if request == "guest-patch" and args[0] == "200":
-            patch_calls += 1
-            if patch_calls == 1:
-                c.calls.append((node, request, *args))
-                raise Killed  # interrupted before patching finished
-        return orig_call(node, request, *args, timeout=timeout)
-
-    c.call = call
-    j, _, _ = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_nodes=False)
-    with pytest.raises(Killed):
-        j.run_window()
-
-    j2, _, _ = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_nodes=False)
-    j2.sleep = lambda seconds: (_ for _ in ()).throw(Killed()) if seconds >= 600 else clock.sleep(seconds)
-    with pytest.raises(Killed):
-        j2.run_window(resume=True)
-    step = next(s for s in j2.state["window"]["steps"] if s["id"] == "200")
-    assert step["snapshot"] == "prepatch-20261025-030500"
-    assert step["earlier_snapshot"] == "prepatch-20261025-030000"
-    assert "guest-delsnapshot" not in c.requests("200")
-
-    j3, _, _ = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_nodes=False)
-    j3.run_window(resume=True)
-    assert ("pve1", "guest-delsnapshot", "200", "prepatch-20261025-030500") in c.calls
-    assert ("pve1", "guest-delsnapshot", "200", "prepatch-20261025-030000") in c.calls
-
-
-def test_self_reboot_resume_appends_snapshot_delete_warning(tmp_path):
-    clock = Clock()
-    c = FakeCluster(GUESTS, clock, need_restart={"200"})
-    j, c, _ = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_nodes=False)
-    j.sleep = lambda seconds: (_ for _ in ()).throw(Killed()) if seconds >= 600 else clock.sleep(seconds)
-    with pytest.raises(Killed):
-        j.run_window()
-
-    c.fail[("guest-delsnapshot", "200")] = "snapshot busy"
-    j2, _, _ = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_nodes=False)
-    lines = j2.run_window(resume=True)
-    docker1 = next(l for l in lines if "**docker1**" in l)
-    assert "Couldn't delete snapshot prepatch-20261025-030000" in docker1
-
-
-def test_janitor_rebooting_its_own_node_announces_and_resumes(tmp_path):
-    clock = Clock()
-    c = FakeCluster(GUESTS, clock, node_reboot={"pve1"})
-    j, c, n = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_guests=False)
-
-    def die(seconds):
-        if ("pve1", "node-reboot") in c.calls:
-            raise Killed  # its VM went down with the node
-        clock.sleep(seconds)
-    j.sleep = die
-    with pytest.raises(Killed):
-        j.run_window()
-    assert n.reports[-1][0] == "Maintenance window: rebooting pve1"
-    j2, _, n2 = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_guests=False)
-    lines = j2.run_window(resume=True)
-    assert "rebooted" in next(l for l in lines if "**pve1**" in l)
-    assert c.calls.count(("pve1", "node-reboot")) == 1  # not rebooted again after resuming
-
-
-def test_janitor_migrated_off_its_node_by_ha_carries_on(tmp_path):
-    clock = Clock()
-    c = FakeCluster(GUESTS, clock, node_reboot={"pve1"})
-    j, c, n = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_guests=False)
-    lines = j.run_window()  # never killed: HA live-migrated its VM before the node went down
-    pve1 = next(l for l in lines if "**pve1**" in l)
-    assert pve1.startswith("✅") and "rebooted" in pve1 and "never went down" not in pve1
-    assert c.calls.count(("pve1", "node-reboot")) == 1
-
-
-def test_node_reboot_leaves_ha_guests_to_ha(tmp_path):
-    clock = Clock()
-    guests = [dict(g, hastate="started") if g["vmid"] == 102 else g for g in GUESTS]
-    c = FakeCluster(guests, clock, node_reboot={"pve1"})
-    j, c, n = janitor(tmp_path, clock, cluster=c, self_guest="", redeploy=False, reboot_guests=False)
-    j.run_window()
-    assert ("pve1", "guest-start", "102") not in c.calls
-
-
-def test_snapshot_from_an_interrupted_patch_is_dropped_on_resume(tmp_path):
-    clock = Clock()
-    c = FakeCluster(GUESTS, clock)
-    patch = c.call
-
-    def call(node, request, *args, timeout=900):
-        out = patch(node, request, *args, timeout=timeout)
-        if request == "guest-patch" and args[0] == "200" and c.requests("200").count("guest-patch") == 1:
-            raise Killed  # upgrading Docker restarted the janitor's container mid-step
-        return out
-    c.call = call
-    j, _, n = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_nodes=False)
-    with pytest.raises(Killed):
-        j.run_window()
-    j2, _, n2 = janitor(tmp_path, clock, cluster=c, redeploy=False, reboot_nodes=False)
-    lines = j2.run_window(resume=True)
-    assert "no updates" in next(l for l in lines if "**docker1**" in l)
-    assert ("pve1", "guest-delsnapshot", "200", "prepatch-20261025-030000") in c.calls
-
-
-def test_failed_patch_keeps_the_snapshot_and_skips_the_restart(tmp_path):
-    clock = Clock()
-    c = FakeCluster(GUESTS, clock, need_restart={"101"}, fail={("guest-patch", "101"): "dpkg error"})
-    j, c, n = janitor(tmp_path, clock, cluster=c, self_guest="", redeploy=False, reboot_nodes=False)
-    lines = j.run_window()
-    web = next(l for l in lines if "**web**" in l)
-    assert web.startswith("❌") and "kept for rollback" in web
-    assert "guest-reboot" not in c.requests("101") and "guest-delsnapshot" not in c.requests("101")
-
-
-def test_requests_patch_now_but_leave_its_own_guest_to_the_window(tmp_path):
-    clock = Clock()
-    j, c, n = janitor(tmp_path, clock)
-    j.check()
-    j.request_guests([102, 200])
-    j.run_job(j.queue.get())
-    results = j.jobs[-1]["results"]
-    assert results[0].startswith("✅ **dns**") and "only patched in the maintenance window" in results[1]
-    with pytest.raises(ValueError):
-        j.request_redeploy("nope")
-
-
-def test_bus_marks_changes_destructive(tmp_path):
+def test_bus_offers_no_patching(tmp_path):
     from proxmox_janitor.__main__ import bus_tools
     from proxmox_janitor.bus import Runtime
-    clock = Clock()
-    j, c, n = janitor(tmp_path, clock)
-    tools = {t.name: t for t in bus_tools(j, Monitor(c, j.cfg, n, j.state), Runtime("janitor"))}
-    assert not any(tools[t].read_only for t in ("patch_guests", "patch_node", "redeploy_containers"))
-    assert all(tools[t].read_only for t in ("janitor_status", "health", "list_updates", "job_status"))
+    c = cfg(tmp_path)
+    m = Monitor(FakeCluster(GUESTS, Clock()), c, FakeNotifier(), State(str(tmp_path / "s.json")))
+    tools = {t.name: t for t in bus_tools(m, c, Runtime("janitor"))}
+    assert tools["health"].read_only
+    assert not {"patch_guests", "patch_node", "redeploy_containers", "janitor_status"} & set(tools)
 
 
 # --- health ---
@@ -651,17 +363,6 @@ def test_waiting_for_a_busy_window_doesnt_clear_an_alert(tmp_path):
     assert "CPU at 90%" in sent[-1].sections[0].lines[0]  # the disk is still waiting for its next check
 
 
-def test_health_and_patch_digests_dont_clear_each_other(tmp_path):
-    n = Notifier([], 24, State(str(tmp_path / "s.json")))
-    sent = []
-    n._deliver = lambda msg, due: sent.append(msg) or True
-    n.send([Finding("updates:node:pve1", "pve1: 3 updates")], owns=lambda k: not is_health(k))
-    n.send([Finding("cpu:guest:101", "web: CPU at 95%")], owns=is_health)
-    n.send([], owns=is_health)  # CPU back to normal
-    assert "updates:node:pve1" in n.state["notified"] and len(sent) == 3
-    assert sent[-1].sections[0].lines == ["web: CPU at 95%"]  # only the CPU item cleared
-
-
 # --- notifications ---
 
 def test_long_digests_are_paged_at_line_breaks():
@@ -730,7 +431,7 @@ def test_config(monkeypatch):
     assert (c.cpu_percent, c.mem_percent, c.sustain_minutes, c.disk_percent, c.disk_target_percent) == (75, 75, 15, 85, 70)
     assert (c.resize, c.resize_target_percent, c.resize_max_cores, c.resize_max_mem_gb, c.node_mem_max_percent) == \
         (True, 60, 8, 32, 90)
-    assert (c.window_day, c.window_time, c.reboot_guests, c.reboot_nodes, c.redeploy) == ("sun", "03:00", True, True, True)
+    assert not hasattr(c, "window_day")  # patching is Patchers Anonymous's
     monkeypatch.setenv("RESIZE_TARGET_PERCENT", "75")  # must be below the thresholds
     with pytest.raises(SystemExit):
         Config.from_env()
@@ -751,25 +452,13 @@ def node_cmd():
     return mod
 
 
-def test_node_cmd_parses_apt_simulation():
-    m = node_cmd()
-    out = "\n".join([
-        "@@UPDATE_RC 0",
-        "Inst libc6 [2.41-12] (2.41-12+deb13u1 Debian:13.2/stable, Debian-Security:13/stable-security [amd64])",
-        "Remv oldpkg [0.9]",
-        "@@STALE nginx",
-        "@@KERNEL 6.1.0-25-amd64 6.1.0-26-amd64",
-    ])
-    lxc, vm = m.parse_check(out, is_vm=False), m.parse_check(out, is_vm=True)
-    assert [u["pkg"] for u in lxc["updates"]] == ["libc6"] and lxc["updates"][0]["security"]
-    assert lxc["removals"] == ["oldpkg"] and len(lxc["reasons"]) == 1 and len(vm["reasons"]) == 2
-    assert m.size_bytes("10G") == 10 * GIB and m.size_bytes("512M") == 512 * 1024 ** 2 and m.size_bytes("x") == 0
-
-
 def test_node_cmd_refuses_anything_unexpected():
     m = node_cmd()
-    for bad in ["", "reboot", "node-reboot now", "guest-check 102; rm -rf /", "guest-check abc", "guest-snapshot 102 0",
-                "guest-delsnapshot 102 important-snap", "guest-grow 102 rootfs 0 90", "guest-grow 102 rootfs 1000 90",
+    for bad in ["", "reboot", "guest-status 102; rm -rf /", "guest-status abc",
+                # patching moved to Patchers Anonymous: none of it is the janitor's any more
+                "node-check", "node-patch", "node-reboot", "guest-check 102", "guest-snapshot 102 2", "guest-patch 102",
+                "guest-reboot 102", "guest-start 102", "guest-delsnapshot 102 prepatch-20261025-030000",
+                "guest-grow 102 rootfs 0 90", "guest-grow 102 rootfs 1000 90",
                 "guest-grow 102 rootfs 5 100", "guest-grow 102 rootfs 5 40", "guest-grow 102 efidisk0 5 90",
                 "guest-grow 102 rootfs 5", "inventory now", "guest-resize 102 swap 1024 90",
                 "guest-resize 102 cores 0 90", "guest-resize 102 memory 1024 100", "guest-resize 102 cores 4"]:
@@ -820,55 +509,6 @@ def test_node_cmd_resize_checks_the_node_first(monkeypatch):
         m.guest_resize("200", "cores", "4", "90")
 
 
-def test_node_cmd_check_asks_for_a_restart_when_a_resize_is_waiting(monkeypatch):
-    m = node_cmd()
-    monkeypatch.setattr(m, "guest_type", lambda vmid: "qemu")
-    monkeypatch.setattr(m, "guest_running", lambda vmid, kind: True)
-    monkeypatch.setattr(m, "in_guest", lambda vmid, kind, script, timeout: "@@UPDATE_RC 0\n@@KERNEL 6.1 6.1")
-    monkeypatch.setattr(m, "pending", lambda vmid, kind: {"memory": ("8192", "12288"), "name": ("a", "b")})
-    facts = m.guest_check("200")
-    assert facts["restart_needed"] and facts["reasons"] == ["CPU/RAM change waits for a restart: memory 8192 -> 12288"]
-
-    m = node_cmd()
-    monkeypatch.setattr(m, "quorum", lambda: (True, ["pve2"]))
-    ran = []
-    monkeypatch.setattr(m, "run", lambda cmd, timeout=600: ran.append(cmd) or (0, ""))
-    with pytest.raises(m.Refused, match="every node online"):
-        m.node_reboot()
-    assert not ran
-
-
-def test_node_cmd_reboot_lock(tmp_path, monkeypatch):
-    m = node_cmd()
-    lock = tmp_path / "lock"
-    monkeypatch.setattr(m, "REBOOT_LOCK", str(lock))
-    monkeypatch.setattr(m, "quorum", lambda: (True, []))
-    monkeypatch.setattr(m.socket, "gethostname", lambda: "pve1")
-    nodes = [{"node": "pve2", "uptime": 10 ** 6}]
-    monkeypatch.setattr(m, "_resources", lambda kind: nodes)
-    pend, ran = [""], []
-
-    def fake_run(cmd, timeout=600):
-        ran.append(cmd)
-        return 0, pend[0] if cmd[0] == "systemctl" else ""
-
-    monkeypatch.setattr(m, "run", fake_run)
-    pend[0] = "janitor-node-reboot.timer loaded active waiting"
-    with pytest.raises(m.Refused, match="already scheduled"):
-        m.node_reboot()
-    pend[0] = ""
-    lock.write_text(f"{int(m.time.time()) - 30} pve2\n")  # pve2 asked 30s ago and hasn't rebooted
-    with pytest.raises(m.Refused, match="pve2"):
-        m.node_reboot()
-    assert not any(c[0] == "systemd-run" for c in ran)
-    nodes[0]["uptime"] = 5  # pve2 is back
-    assert m.node_reboot()["rebooting"] and lock.read_text().split()[1] == "pve1"
-    with pytest.raises(m.Refused, match="pve1"):
-        m.node_reboot()  # now it is this node's own fresh request
-    lock.write_text(f"{int(m.time.time()) - 600} pve2\n")  # old marker
-    assert m.node_reboot()["rebooting"]
-
-
 def test_node_cmd_clamps_caller_limits(monkeypatch):
     m = node_cmd()
     ran = node_resize_env(monkeypatch, m, {"cores": "2", "memory": "4096"}, [])
@@ -894,38 +534,6 @@ def test_node_cmd_main_returns_json_on_unexpected_errors(monkeypatch, capsys):
     monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "inventory")
     assert m.main() == 1
     assert "unexpected KeyError" in json.loads(capsys.readouterr().out)["error"]
-
-
-def test_node_cmd_scripts_repair_dpkg_and_report_mktemp_failure():
-    m = node_cmd()
-    assert m.PATCH_SH.index("dpkg --configure -a") < m.PATCH_SH.index("full-upgrade")
-    assert '@@RC 1' in m.PATCH_SH and '@@UPDATE_RC 1' in m.CHECK_SH
-
-
-def test_node_cmd_guest_status_reports_uptime(monkeypatch):
-    m = node_cmd()
-    monkeypatch.setattr(m, "guest_type", lambda vmid: "lxc")
-    monkeypatch.setattr(m, "guest_running", lambda vmid, kind: True)
-    monkeypatch.setattr(m.socket, "gethostname", lambda: "pve1")
-    monkeypatch.setattr(m, "pvesh", lambda path, timeout=60: {"uptime": 42})
-    assert m.guest_status("101")["uptime"] == 42
-
-
-def test_node_cmd_kernel_sort():
-    m = node_cmd()
-    assert sorted(["6.17.2-1-pve", "7.0.14-24-pve", "6.17.13-2-pve"], key=m.version_key)[-1] == "7.0.14-24-pve"
-
-
-def test_scripts_avoid_hardcoded_tmp():
-    m = node_cmd()
-    for name, script in (("CHECK_SH", m.CHECK_SH), ("PATCH_SH", m.PATCH_SH)):
-        assert "/tmp/" not in script, f"{name} must not hardcode /tmp/"
-        assert "mktemp" in script and "trap 'rm -f \"$tmp\"' EXIT" in script
-    unattended = (ROOT / "deploy" / "unattended-upgrades.sh").read_text(encoding="utf-8")
-    assert "/tmp/" not in unattended
-    assert "pct push" not in unattended
-    assert re.search(r"pct exec \\?\$ct -- sh -c \\?\"\\?\$script\\?\"", unattended)
-    assert "sh -s" not in unattended
 
 
 DEPLOY_WORKFLOWS = sorted(p for p in ROOT.rglob("deploy.yml")

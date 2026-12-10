@@ -57,17 +57,7 @@ jobs:
           ALERT_TOKEN: ${{ secrets.ALERT_TOKEN }}
           PVE_NODES: ${{ vars.PVE_NODES }}
           DOCKER_HOSTS: ${{ vars.DOCKER_HOSTS }}
-          SELF_GUEST: ${{ vars.SELF_GUEST }}
           TIMEZONE: ${{ vars.TIMEZONE }}
-          CHECK_TIME: ${{ vars.CHECK_TIME }}
-          WINDOW_DAY: ${{ vars.WINDOW_DAY }}
-          WINDOW_TIME: ${{ vars.WINDOW_TIME }}
-          WINDOW_HOURS: ${{ vars.WINDOW_HOURS }}
-          REBOOT_GUESTS: ${{ vars.REBOOT_GUESTS }}
-          REBOOT_NODES: ${{ vars.REBOOT_NODES }}
-          REDEPLOY: ${{ vars.REDEPLOY }}
-          KEEP_SNAPSHOTS: ${{ vars.KEEP_SNAPSHOTS }}
-          SNAPSHOT_KEEP: ${{ vars.SNAPSHOT_KEEP }}
           EXCLUDE_GUESTS: ${{ vars.EXCLUDE_GUESTS }}
           CPU_PERCENT: ${{ vars.CPU_PERCENT }}
           MEM_PERCENT: ${{ vars.MEM_PERCENT }}
@@ -107,8 +97,7 @@ jobs:
           mkdir -p stage/context
           cp -r proxmox_janitor requirements.txt Dockerfile .dockerignore stage/context/
           (umask 077; : > stage/agent.env)
-          for v in ALERT_RELAY_URL ALERT_TOKEN PVE_NODES DOCKER_HOSTS SELF_GUEST TIMEZONE CHECK_TIME WINDOW_DAY WINDOW_TIME \
-                   WINDOW_HOURS REBOOT_GUESTS REBOOT_NODES REDEPLOY KEEP_SNAPSHOTS SNAPSHOT_KEEP \
+          for v in ALERT_RELAY_URL ALERT_TOKEN PVE_NODES DOCKER_HOSTS TIMEZONE \
                    EXCLUDE_GUESTS CPU_PERCENT MEM_PERCENT SUSTAIN_MINUTES MONITOR_SECONDS DISK_PERCENT \
                    RESIZE RESIZE_TARGET_PERCENT RESIZE_MAX_CORES RESIZE_MAX_MEM_GB NODE_MEM_MAX_PERCENT \
                    DISK_TARGET_PERCENT GROW_MIN_GB GROW_MAX_GB STORAGE_MAX_PERCENT DISK_MINUTES \

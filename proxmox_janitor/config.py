@@ -47,24 +47,10 @@ def _pairs(name: str, example: str) -> dict[str, str]:
 class Config:
     nodes: dict[str, str]  # Proxmox node name -> SSH address
     docker_hosts: dict[str, str] = field(default_factory=dict)  # guest name -> SSH address (agent-redeploy)
-    self_guest: str = ""  # VMID of the guest the janitor itself runs in: always handled last
     ssh_key: str = "/var/lib/proxmox-janitor/.ssh/id_ed25519"
     known_hosts: str = "/var/lib/proxmox-janitor/known_hosts"
-
-    # Schedule (local time in `timezone`): a check every day, the maintenance window every week
     timezone: str = "UTC"
-    check_time: str = "07:00"
-    window_day: str = "sun"
-    window_time: str = "03:00"
-    window_hours: int = 3  # don't start a missed window later than this after window_time
-
-    # Maintenance window: every guest, then every agent container, then every node
-    reboot_guests: bool = True  # restart guests whose patches need it (the janitor's own guest last)
-    reboot_nodes: bool = True  # reboot nodes one at a time, quorum checked (the janitor's own node last)
-    redeploy: bool = True  # rebuild every agent container on the docker hosts
-    keep_snapshots: bool = False  # true: keep the pre-patch snapshot after a successful patch too
-    snapshot_keep: int = 2
-    exclude: list[str] = field(default_factory=list)  # VMIDs or names never patched, restarted or resized
+    exclude: list[str] = field(default_factory=list)  # VMIDs or names never resized or grown
 
     # Health: guests resized when CPU/RAM stay high (nodes alerted), disks grown when they fill up
     cpu_percent: int = 75
@@ -112,9 +98,6 @@ class Config:
         nodes = _pairs("PVE_NODES", "pve1=192.0.2.11")
         if not nodes:
             raise SystemExit("PVE_NODES is required (e.g. pve1=192.0.2.11,pve2=192.0.2.12)")
-        day = (os.environ.get("WINDOW_DAY") or "sun").strip().lower()[:3]
-        if day not in DAYS:
-            raise SystemExit(f"WINDOW_DAY must be a weekday name, got {day!r}")
         target, threshold = _int("DISK_TARGET_PERCENT", 70), _int("DISK_PERCENT", 85)
         if not 10 <= target < threshold <= 99:
             raise SystemExit("need 10 <= DISK_TARGET_PERCENT < DISK_PERCENT <= 99")
@@ -125,19 +108,9 @@ class Config:
         return cls(
             nodes=nodes,
             docker_hosts=_pairs("DOCKER_HOSTS", "docker1=192.0.2.21"),
-            self_guest=os.environ.get("SELF_GUEST", "").strip(),
             ssh_key=os.environ.get("SSH_KEY", "").strip() or cls.ssh_key,
             known_hosts=os.environ.get("KNOWN_HOSTS", "").strip() or cls.known_hosts,
             timezone=os.environ.get("TIMEZONE", "").strip() or "UTC",
-            check_time=_time("CHECK_TIME", "07:00"),
-            window_day=day,
-            window_time=_time("WINDOW_TIME", "03:00"),
-            window_hours=max(1, _int("WINDOW_HOURS", 3)),
-            reboot_guests=_bool("REBOOT_GUESTS", True),
-            reboot_nodes=_bool("REBOOT_NODES", True),
-            redeploy=_bool("REDEPLOY", True),
-            keep_snapshots=_bool("KEEP_SNAPSHOTS", False),
-            snapshot_keep=min(9, max(1, _int("SNAPSHOT_KEEP", 2))),
             exclude=_list("EXCLUDE_GUESTS"),
             cpu_percent=cpu,
             mem_percent=mem,

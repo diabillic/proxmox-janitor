@@ -84,7 +84,7 @@ for entry in "${node_list[@]}"; do
   pve_nodes+="${pve_nodes:+,}$name=$addr"
 done
 
-echo "==> Docker hosts: the janitor may start and watch agent rebuilds"
+echo "==> Docker hosts: the janitor may list the containers (Uptime Kuma sync)"
 docker_hosts=""
 for v in $DOCKER_VMS; do
   read -r ip name key <<<"$(vm_info "$v")"
@@ -93,11 +93,12 @@ for v in $DOCKER_VMS; do
   echo "$ip $key" >> "$tmp/known_hosts"
   from=$JIP
   [[ "$ip" == "$JIP" ]] && from="$JIP,172.16.0.0/12"  # from its own container, sshd sees the bridge address
-  line="command=\"/usr/local/sbin/agent-redeploy-ssh\",restrict,from=\"$from\" $(cut -d' ' -f1-3 "$tmp/janitor.pub")"
+  line="command=\"/usr/local/sbin/agent-redeploy-ssh list\",restrict,from=\"$from\" $(cut -d' ' -f1-3 "$tmp/janitor.pub")"
+  comment=$(cut -d' ' -f3 "$tmp/janitor.pub")
   vm "$ip" "set -e
 test -x /usr/local/sbin/agent-redeploy-ssh || { echo 'agent-redeploy is missing: run docker-host.sh from the dockerfile-agent repo first' >&2; exit 1; }
 f=/home/deploy/.ssh/authorized_keys; t=\$(mktemp)
-grep -v 'agent-redeploy-ssh' \$f > \$t || true
+grep -v -F ' $comment' \$f > \$t || true  # only the janitor's old line
 echo '$line' >> \$t
 install -m 600 -o deploy -g deploy \$t \$f; rm -f \$t"
   echo "  $name ($ip)"
@@ -120,7 +121,6 @@ echo "==> Repository variables"
 "$GH" variable set PRIORITY --repo "$REPO" --body "${PRIORITY:-high}"
 "$GH" variable set PVE_NODES --repo "$REPO" --body "$pve_nodes"
 "$GH" variable set DOCKER_HOSTS --repo "$REPO" --body "$docker_hosts"
-"$GH" variable set SELF_GUEST --repo "$REPO" --body "${JANITOR_VM#*:}"
 [[ -n "${BUS_HOST_PORT:-}" ]] && "$GH" variable set BUS_HOST_PORT --repo "$REPO" --body "$BUS_HOST_PORT"
 
 cat <<EOF
