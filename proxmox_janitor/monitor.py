@@ -23,7 +23,7 @@ import time
 from . import health
 from .config import Config
 from .findings import Finding
-from .notify import CPU, DISK, MEM, Notifier, is_health, labels
+from .notify import CPU, DISK, MEM, NODE_DOWN, Notifier, is_health, labels
 from .pve import Cluster, RemoteError
 from .state import State
 
@@ -71,9 +71,19 @@ class Monitor:
     # --- CPU and RAM ---
 
     def sample(self, inv: dict) -> list[Finding]:
-        now, over = self.clock(), self.state["over"]
+        now, over, offline_nodes = self.clock(), self.state["over"], self.state["offline_nodes"]
         seen, findings, latest = set(), [], {}
         self.waiting = set()
+        offline_now = {n["node"] for n in (inv.get("nodes") or []) if n.get("node") and n.get("status") != "online"}
+        offline_now |= {str(n) for n in (inv.get("offline") or []) if n}
+        for node in sorted(offline_now):
+            since = offline_nodes.setdefault(node, now)
+            minutes = max(0, int((now - since) // 60))
+            _, md = labels("node", node, node, node)
+            findings.append(Finding(f"node-down:{node}", f"Node {node} is offline ({minutes} min).",
+                                    severity="error", section=NODE_DOWN, line=f"{md} — offline ({minutes} min)"))
+        for node in [n for n in offline_nodes if n not in offline_now]:
+            del offline_nodes[node]
         rows = [("node", n["node"], n["node"], n["node"], n) for n in inv.get("nodes") or [] if n.get("status") == "online"]
         rows += [(g.get("type", "lxc"), str(g["vmid"]), g.get("name") or str(g["vmid"]), g.get("node", "?"), g)
                  for g in inv.get("guests") or []

@@ -17,6 +17,7 @@ AUTHOR = "Proxmox janitor"
 FOREVER_HOURS = 24 * 365 * 10
 
 # Digest sections, in display order (findings are filed under one each).
+NODE_DOWN = "🔴 Offline nodes"
 PROBLEMS = "❌ Problems"
 CPU = "🔥 Sustained high CPU"
 MEM = "🧠 Sustained high memory"
@@ -24,10 +25,10 @@ DISK = "💾 Disks"
 RESTART = "🔁 Restart or reboot needed"
 PENDING = "🗓️ Patched in the next maintenance window"
 SKIPPED = "⏸️ Not checked"
-ORDER = [PROBLEMS, CPU, MEM, DISK, RESTART, PENDING, SKIPPED]
+ORDER = [NODE_DOWN, PROBLEMS, CPU, MEM, DISK, RESTART, PENDING, SKIPPED]
 NOTES = {RESTART: "Done in the next maintenance window, or ask Hermes to patch it sooner."}
 
-HEALTH_PREFIXES = ("cpu:", "mem:", "disk:")
+HEALTH_PREFIXES = ("cpu:", "mem:", "disk:", "node-down:")
 KIND_LABEL = {"lxc": "CT", "qemu": "VM"}
 
 

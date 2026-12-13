@@ -1,13 +1,12 @@
-"""Uptime Kuma: a Docker container monitor for every agent on every Docker host.
+"""Uptime Kuma: monitors for every agent (HTTP /health for LXC agents, Docker container for Docker hosts).
 
-Every KUMA_SYNC_MINUTES the janitor asks each Docker host which containers agent-deploy runs there
-(agent-redeploy-ssh `containers`), and makes sure every agent (kind=agent; apps such as Uptime
-Kuma itself aren't agents) has a "Docker Container" monitor in Uptime Kuma on that host's Docker
-host entry, by container name, with the same settings and notification as the rest. New agents get
-theirs within one sync; existing monitors are never changed or deleted.
+Every KUMA_SYNC_MINUTES the janitor queries each online Proxmox node for running agent-tagged LXCs
+(janitor-cmd `lxc-endpoints`) and, when DOCKER_HOSTS is configured, each Docker host for running
+agent containers (agent-redeploy-ssh `containers`). It creates any missing monitors and updates
+managed LXC HTTP monitors when an LXC's DHCP IP changes; unrelated manual monitors are never touched.
 
 Uptime Kuma has no REST API for this, so it talks socket.io like the web UI: login, then the
-lists the server pushes (monitorList, notificationList, dockerHostList), then "add".
+lists the server pushes (monitorList, notificationList, dockerHostList), then "add" / "editMonitor".
 
 One-time setup (notification + Docker hosts), run inside the janitor container:
   echo "$WEBHOOK" | python -m proxmox_janitor.kuma setup --docker-host docker1=tcp://proxy:2375 ...
@@ -17,17 +16,25 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 import sys
 import threading
 import time
 
 from . import health
 from .config import Config
-from .pve import Remote, RemoteError
+from .pve import Cluster, Remote, RemoteError
 
 log = logging.getLogger(__name__)
 
 MANAGED = "Added by the Proxmox janitor: a container monitor for this agent."
+MANAGED_LXC = "Added by the Proxmox janitor: an HTTP health monitor for this LXC agent."
+MANAGED_LXC_DESCRIPTIONS = {MANAGED_LXC, "LXC agent HTTP /health monitor"}
+PRESERVED_MONITOR_FIELDS = (
+    "description", "notificationIDList", "interval", "retryInterval", "resendInterval",
+    "maxretries", "active", "upsideDown", "ignoreTls", "maxredirects",
+    "accepted_statuscodes", "timeout", "parent", "weight",
+)
 
 
 class KumaError(Exception):
@@ -97,6 +104,12 @@ class KumaClient:
         known = set().union(*(m.keys() for m in self.monitors.values())) if self.monitors else set(monitor)
         return self._call("add", {k: v for k, v in monitor.items() if k in known})["monitorID"]
 
+    def edit_monitor(self, monitor: dict) -> int:
+        """Update an existing monitor, keeping only fields this server's version knows."""
+        known = set().union(*(m.keys() for m in self.monitors.values())) if self.monitors else set(monitor)
+        res = self._call("editMonitor", {k: v for k, v in monitor.items() if k in known})
+        return res.get("monitorID", monitor.get("id"))
+
     def add_notification(self, notification: dict) -> dict:
         return self._call("addNotification", notification, None)
 
@@ -114,6 +127,61 @@ def monitor_for(container: str, name: str, docker_host_id: int, notification_id:
         "kafkaProducerSaslOptions": {"mechanism": "None"}, "rabbitmqNodes": [],
         "notificationIDList": {str(notification_id): True} if notification_id else {},
     }
+
+
+def http_monitor_for(name: str, url: str, notification_id: int | None, cfg: Config) -> dict:
+    """An HTTP /health monitor for an LXC agent with the shared settings."""
+    return {
+        "type": "http", "name": name, "method": "GET", "url": url,
+        "interval": cfg.kuma_interval, "retryInterval": cfg.kuma_interval, "resendInterval": 0,
+        "maxretries": cfg.kuma_retries, "active": True, "upsideDown": False, "ignoreTls": False,
+        "maxredirects": 5, "accepted_statuscodes": ["200-299"], "description": MANAGED_LXC,
+        "conditions": [], "kafkaProducerBrokers": [],
+        "kafkaProducerSaslOptions": {"mechanism": "None"}, "rabbitmqNodes": [],
+        "notificationIDList": {str(notification_id): True} if notification_id else {},
+    }
+
+
+def _endpoint_tags(ep: dict) -> set[str]:
+    raw = ep.get("tags") or []
+    if isinstance(raw, str):
+        return {t.strip().lower() for t in re.split(r"[;,\s]+", raw) if t.strip()}
+    return {str(t).strip().lower() for t in raw if str(t).strip()}
+
+
+def plan_lxc(endpoints: list[dict], kuma: KumaClient, cfg: Config) -> tuple[list[dict], list[dict], list[str]]:
+    """HTTP monitors to add or update for LXC agent `endpoints`, and problems to report."""
+    notif = next((n.get("id") for n in kuma.notifications if n.get("name") == cfg.kuma_notification), None)
+    problems = [] if notif else [f"Uptime Kuma has no notification called {cfg.kuma_notification!r}"]
+    http_monitors = [m for m in kuma.monitors.values() if m.get("type") == "http"]
+    by_name = {m.get("name"): m for m in http_monitors if m.get("name")}
+    by_url = {m.get("url") for m in http_monitors if m.get("url")}
+    to_add, to_update, seen = [], [], set()
+    for ep in endpoints:
+        name = (ep.get("name") or "").strip()
+        url = (ep.get("health_url") or "").strip()
+        if not name or not url or name in seen or "failover" in _endpoint_tags(ep):
+            continue
+        seen.add(name)
+        existing = by_name.get(name)
+        if existing is not None:
+            if (existing.get("id") is not None and existing.get("url") != url
+                    and (existing.get("description") or "").strip() in MANAGED_LXC_DESCRIPTIONS):
+                updated = http_monitor_for(name, url, notif, cfg)
+                updated["id"] = existing["id"]
+                for field in PRESERVED_MONITOR_FIELDS:
+                    if field in existing:
+                        updated[field] = existing[field]
+                to_update.append(updated)
+                by_url.add(url)
+            continue
+        if url in by_url:
+            continue
+        m = http_monitor_for(name, url, notif, cfg)
+        to_add.append(m)
+        by_name[name] = m
+        by_url.add(url)
+    return to_add, to_update, problems
 
 
 def plan(agents: dict[str, list[str]], kuma: KumaClient, cfg: Config) -> tuple[list[dict], list[str]]:
@@ -140,27 +208,74 @@ def plan(agents: dict[str, list[str]], kuma: KumaClient, cfg: Config) -> tuple[l
 
 
 class KumaSync:
-    def __init__(self, docker: Remote, cfg: Config, notifier, state, client=KumaClient):
-        self.docker, self.cfg, self.notifier, self.state, self.client = docker, cfg, notifier, state, client
+    def __init__(self, docker: Remote | None, cfg: Config, notifier, state, client=KumaClient,
+                 cluster: Cluster | None = None):
+        self.docker, self.cfg, self.notifier, self.state, self.client, self.cluster = (
+            docker, cfg, notifier, state, client, cluster
+        )
 
     def agents(self) -> dict[str, list[str]]:
+        if self.docker is None or not self.cfg.docker_hosts:
+            return {}
         out = {}
         for host in self.cfg.docker_hosts:
             res = self.docker.call(host, "containers", timeout=60)
             out[host] = sorted(c["name"] for c in res.get("containers") or [] if c.get("kind", "agent") == "agent")
         return out
 
+    def lxc_endpoints(self) -> tuple[list[dict], list[str]]:
+        if self.cluster is None:
+            return [], []
+        problems: list[str] = []
+        inv = self.cluster.inventory()
+        inv_nodes = inv.get("nodes") or []
+        if inv_nodes:
+            online = {n.get("node") for n in inv_nodes if n.get("status") == "online"}
+            nodes = [n for n in self.cfg.nodes if n in online]
+        else:
+            nodes = list(self.cfg.nodes)
+        seen: dict[str, dict] = {}
+        for node in nodes:
+            try:
+                res = self.cluster.call(node, "lxc-endpoints", timeout=60)
+            except RemoteError as exc:
+                problems.append(str(exc))
+                continue
+            for ep in res.get("endpoints") or []:
+                name = (ep.get("name") or "").strip()
+                if not name or "failover" in _endpoint_tags(ep):
+                    continue
+                seen.setdefault(name, ep)
+        return list(seen.values()), problems
+
     def run_once(self) -> list[str]:
-        """Add whatever is missing; returns the result lines (also posted when something was added)."""
+        """Add or update monitors; returns the result lines (also posted when something changed)."""
         try:
             agents = self.agents()
+            endpoints, lxc_problems = self.lxc_endpoints()
+            problems = list(lxc_problems)
+            added = []
             with self.client(self.cfg.kuma_url, self.cfg.kuma_username, self.cfg.kuma_password) as kuma:
-                todo, problems = plan(agents, kuma, self.cfg)
-                added = []
-                for m in todo:
-                    kuma.add_monitor(m)
-                    added.append(f"📟 Added an Uptime Kuma monitor for **{m['docker_container']}** "
-                                 f"(container on {next(h for h, cs in agents.items() if m['docker_container'] in cs)}).")
+                if self.docker is not None and self.cfg.docker_hosts:
+                    todo, docker_problems = plan(agents, kuma, self.cfg)
+                    for p in docker_problems:
+                        if p not in problems:
+                            problems.append(p)
+                    for m in todo:
+                        kuma.add_monitor(m)
+                        added.append(f"📟 Added an Uptime Kuma monitor for **{m['docker_container']}** "
+                                     f"(container on {next(h for h, cs in agents.items() if m['docker_container'] in cs)}).")
+                if self.cluster is not None:
+                    lxc_add, lxc_update, plan_problems = plan_lxc(endpoints, kuma, self.cfg)
+                    for p in plan_problems:
+                        if p not in problems:
+                            problems.append(p)
+                    for m in lxc_add:
+                        kuma.add_monitor(m)
+                        added.append(f"📟 Added an Uptime Kuma HTTP monitor for **{m['name']}** ({m['url']}).")
+                    for m in lxc_update:
+                        kuma.edit_monitor(m)
+                        added.append(f"🔄 Updated Uptime Kuma HTTP monitor for **{m['name']}** to {m['url']}.")
         except (RemoteError, KumaError) as exc:
             problems, added = [str(exc)], []
         self._report(added, problems)
@@ -229,8 +344,10 @@ def main() -> None:
     from .notify import Notifier
     from .state import State
     state = State(tempfile.mktemp(suffix=".json"))  # not the running janitor's state file
+    cluster = Cluster(cfg.nodes, cfg.ssh_key, cfg.known_hosts)
     docker = Remote(cfg.docker_hosts, cfg.ssh_key, cfg.known_hosts, user="deploy")
-    for line in KumaSync(docker, cfg, Notifier(cfg.notify_urls, cfg.renotify_hours, state), state).run_once() or ["in sync"]:
+    for line in KumaSync(docker, cfg, Notifier(cfg.notify_urls, cfg.renotify_hours, state), state,
+                         cluster=cluster).run_once() or ["in sync"]:
         print(line)
 
 

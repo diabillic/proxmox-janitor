@@ -25,6 +25,7 @@ def bus_tools(monitor: Monitor, cfg: Config, runtime: Runtime) -> list[BusTool]:
         BusTool("health", "Current CPU and memory use of every node and running guest (percent), and which are "
                 "over their threshold and since when.", schema(),
                 lambda: {"latest": monitor.latest, "over_since": dict(monitor.state["over"]),
+                         "offline_nodes": dict(monitor.state["offline_nodes"]),
                          "thresholds": {"cpu": cfg.cpu_percent, "mem": cfg.mem_percent,
                                         "minutes": cfg.sustain_minutes, "disk": cfg.disk_percent}}),
     ]
@@ -62,8 +63,9 @@ def main() -> None:
     log.info("Uptime Kuma: %s", f"{cfg.kuma_url} every {cfg.kuma_sync_minutes} min" if cfg.kuma_url else "off")
 
     threading.Thread(target=monitor.loop, name="janitor-monitor", daemon=True).start()
-    if cfg.kuma_url and cfg.docker_hosts:
-        threading.Thread(target=KumaSync(docker, cfg, notifier, state).loop, name="janitor-kuma", daemon=True).start()
+    if cfg.kuma_url:
+        threading.Thread(target=KumaSync(docker, cfg, notifier, state, cluster=cluster).loop,
+                         name="janitor-kuma", daemon=True).start()
     while True:
         health.beat("scheduler", 120)
         if runtime.wake.wait(30):  # "check now": the monitor already runs every MONITOR_SECONDS

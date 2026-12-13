@@ -10,7 +10,7 @@ from typing import Any
 
 
 class State:
-    SECTIONS = ("notified", "schedule", "window", "over", "grown", "resized", "kuma")
+    SECTIONS = ("notified", "schedule", "window", "over", "grown", "resized", "kuma", "offline_nodes")
 
     def __init__(self, path: str):
         self.path = path

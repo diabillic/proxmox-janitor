@@ -6,6 +6,7 @@ can ask for exactly these things and nothing else (patching is Patchers Anonymou
 Each prints one JSON object on stdout:
 
   inventory                       every guest and node in the cluster: status, tags, CPU, memory
+  lxc-endpoints                   HTTP /health endpoints of running agent-tagged LXCs on this node
   guest-status VMID               whether it's running, its uptime in seconds, and (for a VM) whether its
                                   guest agent answers
   guest-disks VMID                each volume: size, storage, and the filesystems on it with their usage
@@ -19,16 +20,19 @@ Each prints one JSON object on stdout:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
 import socket
 import subprocess
 import sys
+import urllib.parse
 
 GIB = 1024 ** 3
 GROWABLE_FS = ("ext4", "xfs", "btrfs")
 MAX_GROW_GB, MAX_PCT, MAX_CORES, MAX_MEMORY_MIB = 50, 90, 8, 32768  # the janitor's own policy, enforced here
+DEFAULT_HEALTH_URL = "http://127.0.0.1:8765/health"
 
 # Partitions inside a VM: name, start sector, parent disk. A partition can only grow into free
 # space after it, so only the one that starts last on its disk is growable.
@@ -361,10 +365,99 @@ def _resources(kind: str) -> list[dict]:
     return json.loads(out)
 
 
+def _parse_tags(raw) -> list[str]:
+    if not raw:
+        return []
+    return [t.strip() for t in re.split(r"[;,\s]+", str(raw)) if t.strip()]
+
+
+def _first_ipv4(text: str) -> str:
+    for tok in text.split():
+        try:
+            addr = ipaddress.IPv4Address(tok)
+        except ValueError:
+            continue
+        if not addr.is_loopback and not addr.is_link_local:
+            return str(addr)
+    return ""
+
+
+def _parse_health_url(text: str) -> str:
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("export "):
+            s = s[7:].strip()
+        k, sep, v = s.partition("=")
+        if sep and k.strip() == "HEALTH_URL":
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            return v.strip()
+    return ""
+
+
+LOCAL_HEALTH_HOSTS = {"127.0.0.1", "localhost", "0.0.0.0", "::1"}
+READ_LXC_CFG_SH = 'f=$1; [ ! -L "$f" ] && [ -f "$f" ] && head -c 8192 "$f"'
+
+
+def _rewrite_health_url(url: str, ip: str) -> str:
+    fallback = f"http://{ip}:8765/health"
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return fallback
+    if parts.scheme not in ("http", "https"):
+        return fallback
+    host = parts.hostname
+    if host in LOCAL_HEALTH_HOSTS or host == ip:
+        netloc = f"{ip}:{port}" if port is not None else ip
+        return urllib.parse.urlunsplit(parts._replace(netloc=netloc))
+    return fallback
+
+
+def lxc_endpoints() -> dict:
+    """HTTP health endpoints for running agent-tagged (non-failover) LXCs on this node."""
+    node = socket.gethostname()
+    endpoints = []
+    for r in _resources("vm"):
+        if r.get("type") != "lxc" or r.get("node") != node or r.get("status") != "running" or r.get("template"):
+            continue
+        tags = _parse_tags(r.get("tags"))
+        tag_set = {t.lower() for t in tags}
+        if "agent" not in tag_set or "failover" in tag_set:
+            continue
+        vmid = str(r.get("vmid") or "")
+        name = str(r.get("name") or "").strip()
+        if not re.fullmatch(VMID, vmid, re.ASCII) or not re.fullmatch(r"[A-Za-z0-9._-]+", name, re.ASCII) or ".." in name:
+            continue
+        try:
+            rc_cfg, out_cfg = run(["pct", "exec", vmid, "--", "sh", "-c", READ_LXC_CFG_SH,
+                                   "sh", f"/etc/agents/{name}.lxc"], 15, stdout_only=True)
+        except subprocess.TimeoutExpired:
+            continue
+        if rc_cfg != 0:
+            continue  # only managed agent LXCs with a regular non-symlink /etc/agents/<name>.lxc
+        try:
+            rc_ip, out_ip = run(["pct", "exec", vmid, "--", "hostname", "-I"], 15, stdout_only=True)
+        except subprocess.TimeoutExpired:
+            continue
+        ip = _first_ipv4(out_ip) if rc_ip == 0 else ""
+        if not ip:
+            continue
+        url = _rewrite_health_url(_parse_health_url(out_cfg) or DEFAULT_HEALTH_URL, ip)
+        endpoints.append({"vmid": vmid, "name": name, "ip": ip, "health_url": url, "tags": tags})
+    endpoints.sort(key=lambda e: (e["name"], int(e["vmid"])))
+    return {"node": node, "endpoints": endpoints}
+
+
 VMID = r"[1-9]\d{2,8}"
 # request -> (function, a full-match pattern per argument)
 COMMANDS = {
     "inventory": (inventory, []),
+    "lxc-endpoints": (lxc_endpoints, []),
     "guest-status": (guest_status, [VMID]),
     "guest-disks": (guest_disks, [VMID]),
     "guest-grow": (guest_grow, [VMID, DISK_KEY, r"[1-9]\d{0,2}", r"[5-9]\d"]),  # 1-999 GB; 50-99 %

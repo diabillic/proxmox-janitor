@@ -40,13 +40,11 @@ jobs:
   deploy:
     needs: test
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.AGENT_HOST != ''
-    # The runner of the agent's environment: PRIORITY=low deploys from the low-priority runners
-    # to the low-priority Docker host, anything else from the high-priority runner.
-    runs-on: ${{ vars.PRIORITY == 'low' && fromJSON('["self-hosted", "low-priority"]') || fromJSON('["self-hosted", "proxmox"]') }}
+    runs-on: [self-hosted, proxmox]
     env:
       AGENT_HOST: ${{ vars.AGENT_HOST }}
       AGENT_NAME: proxmox-janitor
-      PRIORITY: ${{ vars.PRIORITY }}
+      DEPLOY_TARGET: ${{ vars.DEPLOY_TARGET || 'lxc' }}
       BUS_HOST_PORT: ${{ vars.BUS_HOST_PORT }}
     steps:
       - uses: actions/checkout@v5
@@ -93,7 +91,6 @@ jobs:
           [ -n "$AGENT_HOST" ] || { echo "::error::repo variable AGENT_HOST is not set"; exit 1; }
           [ -n "$PVE_NODES" ] || { echo "::error::repo variable PVE_NODES is not set (run deploy/provision.sh)"; exit 1; }
           [ -f Dockerfile ] || { echo "::error::no Dockerfile yet (dockerfile-agent generates it)"; exit 1; }
-          case "${PRIORITY:-high}" in high|low) ;; *) echo "::error::PRIORITY must be high or low"; exit 1;; esac
           mkdir -p stage/context
           cp -r proxmox_janitor requirements.txt Dockerfile .dockerignore stage/context/
           (umask 077; : > stage/agent.env)
@@ -109,12 +106,16 @@ jobs:
           done
           publish=""
           [ -z "$BUS_HOST_PORT" ] || publish="$BUS_HOST_PORT:${AGENT_BUS_PORT:-8765}"
-          printf 'REVISION=%s\nPUBLISH=%s\nPRIORITY=%s-priority\n' "$GITHUB_SHA" "$publish" "${PRIORITY:-high}" > stage/deploy.env
+          printf 'REVISION=%s\nPUBLISH=%s\nPRIORITY=high-priority\n' "$GITHUB_SHA" "$publish" > stage/deploy.env
 
       - name: Ship, build and run
         run: |
           rsync -a --delete --exclude '__pycache__' stage/ "deploy@$AGENT_HOST:staging/$AGENT_NAME/"
-          ssh "deploy@$AGENT_HOST" sudo /usr/local/sbin/agent-deploy "$AGENT_NAME"
+          if [ "${DEPLOY_TARGET:-lxc}" = "docker" ]; then
+            ssh "deploy@$AGENT_HOST" sudo /usr/local/sbin/agent-deploy "$AGENT_NAME"
+          else
+            ssh "deploy@$AGENT_HOST" sudo /usr/local/sbin/agent-lxc-deploy "$AGENT_NAME"
+          fi
 
       - name: Clean up rendered secrets
         if: always()
