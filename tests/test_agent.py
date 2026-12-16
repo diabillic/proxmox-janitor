@@ -121,7 +121,7 @@ class FakeCluster:
 
 
 class FakeDocker:
-    def __init__(self, clock, agents=("sonarr-agent",)):
+    def __init__(self, clock, agents=("sonarr",)):
         self.clock, self.agents, self.calls, self.started = clock, list(agents), [], None
 
     def call(self, host, request, timeout=60):
@@ -593,14 +593,14 @@ def kuma_sync(tmp_path, kuma, containers):
 
 
 def test_kuma_adds_a_container_monitor_for_every_agent_once(tmp_path):
-    kuma = FakeKuma(monitors={"7": {"type": "docker", "docker_host": 1, "docker_container": "sonarr-agent",
-                                    "name": "sonarr-agent"}})
+    kuma = FakeKuma(monitors={"7": {"type": "docker", "docker_host": 1, "docker_container": "sonarr",
+                                    "name": "sonarr"}})
     sync, n = kuma_sync(tmp_path, kuma, {
-        "docker1": [{"name": "sonarr-agent", "kind": "agent"}, {"name": "unraid-agent", "kind": "agent"},
+        "docker1": [{"name": "sonarr", "kind": "agent"}, {"name": "unraid", "kind": "agent"},
                     {"name": "uptime-kuma", "kind": "app"}],
         "docker2": [{"name": "new-agent", "kind": "agent"}]})
     lines = sync.run_once()
-    assert [(m["docker_container"], m["docker_host"]) for m in kuma.added] == [("unraid-agent", 1), ("new-agent", 2)]
+    assert [(m["docker_container"], m["docker_host"]) for m in kuma.added] == [("unraid", 1), ("new-agent", 2)]
     m = kuma.added[0]
     assert m["type"] == "docker" and m["interval"] == 60 and m["maxretries"] == 1
     assert m["notificationIDList"] == {"3": True} and m["accepted_statuscodes"] == ["200-299"]
@@ -670,9 +670,9 @@ def test_node_cmd_lxc_endpoints_discovers_and_rewrites(monkeypatch):
 
     monkeypatch.setattr(m.socket, "gethostname", lambda: "pve1")
     monkeypatch.setattr(m, "_resources", lambda kind: [
-        {"vmid": 110, "name": "unifi-agent", "node": "pve1", "type": "lxc", "status": "running", "tags": "agent;prod"},
-        {"vmid": 111, "name": "pihole-agent", "node": "pve1", "type": "lxc", "status": "running", "tags": "agent"},
-        {"vmid": 112, "name": "kasa-agent", "node": "pve1", "type": "lxc", "status": "running", "tags": "agent"},
+        {"vmid": 110, "name": "unifi", "node": "pve1", "type": "lxc", "status": "running", "tags": "agent;prod"},
+        {"vmid": 111, "name": "pihole", "node": "pve1", "type": "lxc", "status": "running", "tags": "agent"},
+        {"vmid": 112, "name": "kasa", "node": "pve1", "type": "lxc", "status": "running", "tags": "agent"},
         {"vmid": 113, "name": "sonarr-failover", "node": "pve1", "type": "lxc", "status": "running",
          "tags": "agent;failover"},
         {"vmid": 114, "name": "plain-lxc", "node": "pve1", "type": "lxc", "status": "running", "tags": "web"},
@@ -705,14 +705,14 @@ def test_node_cmd_lxc_endpoints_discovers_and_rewrites(monkeypatch):
             assert "[ ! -L" in inner[2] and "head -c 8192" in inner[2]
             cfg_path = inner[4]
             if vmid == "110":
-                assert cfg_path == "/etc/agents/unifi-agent.lxc"
+                assert cfg_path == "/etc/agents/unifi.lxc"
                 return 0, '# comment\nHEALTH_URL="http://127.0.0.1:9001/healthz"\n'
             if vmid == "111":
                 # File exists with no HEALTH_URL= line -> falls back to default http://<ip>:8765/health
-                assert cfg_path == "/etc/agents/pihole-agent.lxc"
-                return 0, "# managed agent config without explicit HEALTH_URL\nUNIT=pihole-agent\n"
+                assert cfg_path == "/etc/agents/pihole.lxc"
+                return 0, "# managed agent config without explicit HEALTH_URL\nUNIT=pihole\n"
             if vmid == "112":
-                assert cfg_path == "/etc/agents/kasa-agent.lxc"
+                assert cfg_path == "/etc/agents/kasa.lxc"
                 return 0, "export HEALTH_URL='http://localhost:8766/health'\n"
             if vmid == "117":
                 assert cfg_path == "/etc/agents/no-ip-agent.lxc"
@@ -737,19 +737,19 @@ def test_node_cmd_lxc_endpoints_discovers_and_rewrites(monkeypatch):
     assert res["node"] == "pve1"
     by_name = {e["name"]: e for e in res["endpoints"]}
     assert set(by_name) == {
-        "unifi-agent", "pihole-agent", "kasa-agent", "bad-url-agent", "lan-redirect-agent", "ipv6-local-agent",
+        "unifi", "pihole", "kasa", "bad-url-agent", "lan-redirect-agent", "ipv6-local-agent",
     }
     assert "unmanaged-agent" not in by_name
-    assert by_name["unifi-agent"] == {
-        "vmid": "110", "name": "unifi-agent", "ip": "192.0.2.10",
+    assert by_name["unifi"] == {
+        "vmid": "110", "name": "unifi", "ip": "192.0.2.10",
         "health_url": "http://192.0.2.10:9001/healthz", "tags": ["agent", "prod"],
     }
-    assert by_name["pihole-agent"] == {
-        "vmid": "111", "name": "pihole-agent", "ip": "192.0.2.11",
+    assert by_name["pihole"] == {
+        "vmid": "111", "name": "pihole", "ip": "192.0.2.11",
         "health_url": "http://192.0.2.11:8765/health", "tags": ["agent"],
     }
-    assert by_name["kasa-agent"] == {
-        "vmid": "112", "name": "kasa-agent", "ip": "192.0.2.12",
+    assert by_name["kasa"] == {
+        "vmid": "112", "name": "kasa", "ip": "192.0.2.12",
         "health_url": "http://192.0.2.12:8766/health", "tags": ["agent"],
     }
     # Malformed port and arbitrary other-host URLs fall back safely to default rewritten to the LXC's IP
@@ -768,26 +768,26 @@ def test_plan_lxc_adds_updates_managed_and_skips_manual_and_failover(tmp_path):
     from proxmox_janitor.kuma import MANAGED_LXC, plan_lxc
 
     kuma = FakeKuma(monitors={
-        "1": {"id": 1, "type": "http", "name": "unifi-agent", "url": "http://192.0.2.10:8765/health",
+        "1": {"id": 1, "type": "http", "name": "unifi", "url": "http://192.0.2.10:8765/health",
               "description": MANAGED_LXC, "interval": 120, "parent": 9, "weight": 2000,
-              "path": ["Agents", "unifi-agent"], "pathName": "Agents / unifi-agent",
+              "path": ["Agents", "unifi"], "pathName": "Agents / unifi",
               "childrenIDs": [], "tags": [{"id": 1}], "forceInactive": False, "maintenance": False},
-        "2": {"id": 2, "type": "http", "name": "pihole-agent", "url": "http://192.0.2.11:8765/health",
+        "2": {"id": 2, "type": "http", "name": "pihole", "url": "http://192.0.2.11:8765/health",
               "description": "LXC agent HTTP /health monitor"},
         "3": {"id": 3, "type": "http", "name": "manual-agent", "url": "http://192.0.2.12:8765/health",
               "description": "Hand-crafted monitor"},
         "4": {"id": 4, "type": "http", "name": "other-name", "url": "http://192.0.2.14:8765/health",
               "description": "already watching this URL"},
-        "5": {"id": 5, "type": "docker", "name": "kasa-agent", "docker_host": 1, "docker_container": "kasa-agent"},
+        "5": {"id": 5, "type": "docker", "name": "kasa", "docker_host": 1, "docker_container": "kasa"},
     })
     endpoints = [
-        {"vmid": "110", "name": "unifi-agent", "ip": "192.0.2.50", "health_url": "http://192.0.2.50:8765/health",
+        {"vmid": "110", "name": "unifi", "ip": "192.0.2.50", "health_url": "http://192.0.2.50:8765/health",
          "tags": ["agent"]},  # DHCP IP changed -> update
-        {"vmid": "111", "name": "pihole-agent", "ip": "192.0.2.51", "health_url": "http://192.0.2.51:8765/health",
+        {"vmid": "111", "name": "pihole", "ip": "192.0.2.51", "health_url": "http://192.0.2.51:8765/health",
          "tags": ["agent"]},  # legacy description + DHCP IP changed -> update
         {"vmid": "112", "name": "manual-agent", "ip": "192.0.2.52", "health_url": "http://192.0.2.52:8765/health",
          "tags": ["agent"]},  # manual monitor -> never touch
-        {"vmid": "113", "name": "kasa-agent", "ip": "192.0.2.53", "health_url": "http://192.0.2.53:8765/health",
+        {"vmid": "113", "name": "kasa", "ip": "192.0.2.53", "health_url": "http://192.0.2.53:8765/health",
          "tags": ["agent"]},  # only docker monitor exists -> add HTTP monitor
         {"vmid": "114", "name": "url-dup-agent", "ip": "192.0.2.14", "health_url": "http://192.0.2.14:8765/health",
          "tags": ["agent"]},  # URL already monitored -> skip
@@ -797,7 +797,7 @@ def test_plan_lxc_adds_updates_managed_and_skips_manual_and_failover(tmp_path):
     c = cfg(tmp_path, docker_hosts={}, kuma_url="http://kuma:3001")
     to_add, to_update, problems = plan_lxc(endpoints, kuma, c)
     assert problems == []
-    assert [m["name"] for m in to_add] == ["kasa-agent"]
+    assert [m["name"] for m in to_add] == ["kasa"]
     added = to_add[0]
     assert added["type"] == "http" and added["method"] == "GET" and added["url"] == "http://192.0.2.53:8765/health"
     assert added["interval"] == 60 and added["retryInterval"] == 60 and added["resendInterval"] == 0
@@ -807,8 +807,8 @@ def test_plan_lxc_adds_updates_managed_and_skips_manual_and_failover(tmp_path):
     assert added["notificationIDList"] == {"3": True}
 
     assert [(m["id"], m["name"], m["url"]) for m in to_update] == [
-        (1, "unifi-agent", "http://192.0.2.50:8765/health"),
-        (2, "pihole-agent", "http://192.0.2.51:8765/health"),
+        (1, "unifi", "http://192.0.2.50:8765/health"),
+        (2, "pihole", "http://192.0.2.51:8765/health"),
     ]
     # Read-only computed monitorList fields must never be sent to editMonitor; writable fields are preserved
     upd1 = to_update[0]
@@ -841,9 +841,9 @@ def test_kuma_sync_lxc_only_when_docker_hosts_empty(tmp_path):
             self.calls.append((node, request))
             assert node == "pve1" and request == "lxc-endpoints"
             return {"node": "pve1", "endpoints": [
-                {"vmid": "110", "name": "unifi-agent", "ip": "192.0.2.10",
+                {"vmid": "110", "name": "unifi", "ip": "192.0.2.10",
                  "health_url": "http://192.0.2.10:8765/health", "tags": ["agent"]},
-                {"vmid": "111", "name": "pihole-agent", "ip": "192.0.2.99",
+                {"vmid": "111", "name": "pihole", "ip": "192.0.2.99",
                  "health_url": "http://192.0.2.99:8765/health", "tags": ["agent"]},
                 {"vmid": "112", "name": "failover-agent", "ip": "192.0.2.12",
                  "health_url": "http://192.0.2.12:8765/health", "tags": ["agent", "failover"]},
@@ -854,7 +854,7 @@ def test_kuma_sync_lxc_only_when_docker_hosts_empty(tmp_path):
             raise AssertionError("Docker should not be called when docker_hosts is empty")
 
     kuma = FakeKumaWithEdit(monitors={
-        "10": {"id": 10, "type": "http", "name": "pihole-agent", "url": "http://192.0.2.11:8765/health",
+        "10": {"id": 10, "type": "http", "name": "pihole", "url": "http://192.0.2.11:8765/health",
                "description": MANAGED_LXC},
     })
     cluster = FakeLxcCluster()
@@ -863,7 +863,7 @@ def test_kuma_sync_lxc_only_when_docker_hosts_empty(tmp_path):
     sync = KumaSync(ExplodingDocker(), c, n, State(str(tmp_path / "s.json")), client=kuma, cluster=cluster)
     lines = sync.run_once()
     assert cluster.calls == [("pve1", "lxc-endpoints")]
-    assert [m["name"] for m in kuma.added] == ["unifi-agent"]
+    assert [m["name"] for m in kuma.added] == ["unifi"]
     assert [(m["id"], m["url"]) for m in kuma.edited] == [(10, "http://192.0.2.99:8765/health")]
     assert len(lines) == 2 and n.reports[-1][0] == "Uptime Kuma monitors"
 

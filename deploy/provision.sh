@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-time (re-runnable) provisioning of the janitor as a container on a Docker host. Run from an
 # admin workstation with root SSH to every Proxmox node and gh authenticated with admin on this
-# repo. The Docker hosts must already be prepared with the dockerfile-agent repository's
+# repo. The Docker hosts must already be prepared with the dockerfile repository's
 # deploy/docker-host.sh (agent-deploy, agent-redeploy, the deploy user and its runner).
 #
 # It gives the janitor its SSH key (created inside its state volume, it never leaves the host),
@@ -96,7 +96,7 @@ for v in $DOCKER_VMS; do
   line="command=\"/usr/local/sbin/agent-redeploy-ssh list\",restrict,from=\"$from\" $(cut -d' ' -f1-3 "$tmp/janitor.pub")"
   comment=$(cut -d' ' -f3 "$tmp/janitor.pub")
   vm "$ip" "set -e
-test -x /usr/local/sbin/agent-redeploy-ssh || { echo 'agent-redeploy is missing: run docker-host.sh from the dockerfile-agent repo first' >&2; exit 1; }
+test -x /usr/local/sbin/agent-redeploy-ssh || { echo 'agent-redeploy is missing: run docker-host.sh from the dockerfile repo first' >&2; exit 1; }
 f=/home/deploy/.ssh/authorized_keys; t=\$(mktemp)
 grep -v -F ' $comment' \$f > \$t || true  # only the janitor's old line
 echo '$line' >> \$t

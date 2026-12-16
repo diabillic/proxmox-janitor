@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Turns on unattended security upgrades in every running LXC on the given nodes (re-runnable; run it
 # again after adding containers). Containers without apt are skipped. VMs set this up themselves
-# (the dockerfile-agent repository's docker-host.sh does it for Docker hosts).
+# (the dockerfile repository's docker-host.sh does it for Docker hosts).
 #   NODES="pve1 pve2 ..." deploy/unattended-upgrades.sh        (SSH aliases or addresses for root)
 # Env: EXCLUDE ("vmid ..." to leave alone)
 set -euo pipefail

@@ -41,7 +41,7 @@ plus the notification called `KUMA_NOTIFICATION` (`Discord`). A new agent has it
 sync of its first deploy. Monitors are only added, never changed or deleted.
 
 Uptime Kuma needs a Docker host entry per Docker host, named as in `DOCKER_HOSTS` (or mapped with
-`KUMA_DOCKER_HOSTS`). Point each entry at a read-only Docker socket proxy (the dockerfile-agent
+`KUMA_DOCKER_HOSTS`). Point each entry at a read-only Docker socket proxy (the dockerfile
 repository's `deploy/apps/docker-socket-proxy`), not at the Docker API itself. Create the notification
 and the entries once, from inside the janitor container, with the webhook on stdin:
 
@@ -74,7 +74,7 @@ It holds one SSH key and no Proxmox API token.
 
 ## Agent bus (MCP for an assistant such as Hermes Agent)
 
-Same as the other agents (see the sonarr-health-agent README). One read-only tool, `health`, plus
+Same as the other agents (see the sonarr-health README). One read-only tool, `health`, plus
 the common `agent_*` tools. Patching tools are Patchers Anonymous's.
 
 ## Deploy
@@ -92,14 +92,14 @@ and rolls back if the new one doesn't stay up. Each build pulls the newest base 
 | `PRIORITY` | `high` (default) or `low`. Picks the deploying runner (`[self-hosted, proxmox]` or `[self-hosted, low-priority]`) and sets the container label `homelab.priority`. |
 | `BUS_HOST_PORT` | Optional. Host port for the agent bus when several agents share a host. The container still listens on `AGENT_BUS_PORT`. |
 
-To prepare a Docker host, run `deploy/docker-host.sh` from the dockerfile-agent repository. It
+To prepare a Docker host, run `deploy/docker-host.sh` from the dockerfile repository. It
 installs `agent-deploy`, creates the `deploy` user, allows only the given runners in, and turns
 on unattended security upgrades. The systemd unit and bootstrap in `deploy/lxc/` describe the
-service, and the dockerfile-agent generates the Dockerfile from them.
+service, and the dockerfile generates the Dockerfile from them.
 
 ### One-time setup
 
-Prepare the Docker hosts with the dockerfile-agent repository's `deploy/docker-host.sh`. Then, from a
+Prepare the Docker hosts with the dockerfile repository's `deploy/docker-host.sh`. Then, from a
 workstation with root SSH to every node and `gh` logged in:
 
 ```bash
